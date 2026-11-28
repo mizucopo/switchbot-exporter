@@ -7,61 +7,81 @@ permissions:
   contents: read
 
 jobs:
-  docker-platform-checks:
+  docker-quality-platforms:
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: linux/amd64
             runner: ubuntu-latest
+            emulated: false
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
+            emulated: false
     runs-on: ${{ matrix.runner }}
+
     env:
       DOCKERFILE_PATH: "Dockerfile"
       DOCKER_BUILD_CONTEXT: "."
       LOCAL_IMAGE: repo-template-smoke:${{ github.sha }}
       DOCKER_SMOKE_COMMAND: "switchbot-exporter --version"
+      DOCKER_QUALITY_PLATFORM: ${{ matrix.platform }}
+      DOCKER_TEST_TARGET: "test"
+      DOCKER_TEST_IMAGE: repo-template-test:${{ github.sha }}
+
     steps:
       - name: Check out repository
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run repository pre-build checks
+        timeout-minutes: 10
+        run: bash -- .github/scripts/docker-quality-hook.sh before
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Run Docker build checks
-        env:
-          BUILD_PLATFORM: ${{ matrix.platform }}
-        run: docker buildx build --check --platform "$BUILD_PLATFORM" --file "$DOCKERFILE_PATH" "$DOCKER_BUILD_CONTEXT"
-      - name: Run musl integration tests without external network
+        run: docker buildx build --check --platform "$DOCKER_QUALITY_PLATFORM" --file "$DOCKERFILE_PATH" "$DOCKER_BUILD_CONTEXT"
+      - name: Build Docker test stage
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: "."
           file: "Dockerfile"
-          target: test
-          push: false
+          target: ${{ env.DOCKER_TEST_TARGET }}
           platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          tags: ${{ env.DOCKER_TEST_IMAGE }}
+
       - name: Build Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: "."
           file: "Dockerfile"
+          platforms: ${{ matrix.platform }}
           load: true
           push: false
-          platforms: ${{ matrix.platform }}
           tags: ${{ env.LOCAL_IMAGE }}
       - name: Run Docker smoke test
         if: ${{ env.DOCKER_SMOKE_COMMAND != '' }}
-        run: |
-          docker run --rm --network none --entrypoint sh "$LOCAL_IMAGE" -eu -c "$DOCKER_SMOKE_COMMAND"
-          docker run --rm --network none "$LOCAL_IMAGE" switchbot-exporter --help
-          bash tests/docker_smoke.sh "$LOCAL_IMAGE"
+        run: docker run --rm --platform "$DOCKER_QUALITY_PLATFORM" --network none --entrypoint sh "$LOCAL_IMAGE" -eu -c "$DOCKER_SMOKE_COMMAND"
+
+      - name: Run repository post-build checks
+        timeout-minutes: 10
+        run: bash -- .github/scripts/docker-quality-hook.sh after
+      - name: Clean up repository test resources
+        if: always() && steps.checkout.outcome == 'success'
+        timeout-minutes: 5
+        run: bash -- .github/scripts/docker-quality-hook.sh cleanup
 
   docker-quality-checks:
-    needs: docker-platform-checks
+    needs: docker-quality-platforms
     if: always()
     runs-on: ubuntu-latest
+    env:
+      PLATFORM_RESULT: ${{ needs.docker-quality-platforms.result }}
     steps:
-      - name: Require both Docker platforms to pass
-        env:
-          PLATFORM_RESULT: ${{ needs.docker-platform-checks.result }}
+      - name: Require all Docker platform checks
         run: test "$PLATFORM_RESULT" = success

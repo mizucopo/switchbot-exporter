@@ -8,6 +8,10 @@ authors = ["みず <mizu.copo@gmail.com>"]
 license = "MIT"
 readme = "README.md"
 
+[profile.release]
+lto = "thin"
+strip = true
+
 [dependencies]
 anyhow = "1"
 axum = "0.8"
@@ -24,7 +28,3 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync",
 tokio = { version = "1", features = ["test-util", "io-util"] }
 tokio-rustls = "0.26"
 tower = { version = "0.5", features = ["util"] }
-
-[profile.release]
-strip = true
-lto = "thin"
