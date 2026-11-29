@@ -99,10 +99,11 @@ jobs:
           RUST_RELEASE_DIR: ${{ runner.temp }}/rust-release
           GH_TOKEN: ${{ github.token }}
         run: python -I .github/scripts/release.py rust-build
-      - name: Verify packaged exporter with mock SwitchBot API
+      - name: Verify packaged product behavior
         env:
-          DISTRIBUTION_OUTPUT: ${{ runner.temp }}/rust-release
-        run: python -I .github/scripts/release_smoke.py --verify-existing --target "$RUST_RELEASE_TARGET" --output "$DISTRIBUTION_OUTPUT"
+          RUST_RELEASE_DIR: ${{ runner.temp }}/rust-release
+          RUST_RELEASE_VERIFY_SCRIPT: ".github/scripts/release_smoke.py"
+        run: python -I "./$RUST_RELEASE_VERIFY_SCRIPT" --target "$RUST_RELEASE_TARGET" --output "$RUST_RELEASE_DIR" --verify-existing
       - name: Retain verified Rust distribution
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -334,12 +335,23 @@ jobs:
         run: bash .github/scripts/manage-docker-image-owner.sh verify "$TAG"
       - name: Build and validate native image
         if: steps.image-state.outputs.version_exists != 'true'
+        env:
+          DOCKER_RELEASE_ADDITIONAL_SMOKES: "[[\"switchbot-exporter\", \"--help\"]]"
+          DOCKER_RELEASE_SMOKE_SCRIPT: "tests/docker_smoke.sh"
         run: |
           docker build --check .
           docker build -t release-check .
           docker run --rm --network none release-check switchbot-exporter --version
-          docker run --rm --network none release-check switchbot-exporter --help
-          bash tests/docker_smoke.sh release-check
+          python3 - <<'PY'
+          import json, os, subprocess
+          for argv in json.loads(os.environ["DOCKER_RELEASE_ADDITIONAL_SMOKES"]):
+              subprocess.run(
+                  ["docker", "run", "--rm", "--network", "none", "--", "release-check", *argv],
+                  check=True,
+              )
+          PY
+          env -u GH_TOKEN -u DOCKERHUB_TOKEN -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+            bash "./$DOCKER_RELEASE_SMOKE_SCRIPT" release-check
 
       - name: Set up QEMU
         if: steps.image-state.outputs.version_exists != 'true'
@@ -369,7 +381,7 @@ jobs:
         with:
           context: .
           push: true
-          platforms: linux/amd64,linux/arm64
+          platforms: "linux/amd64,linux/arm64"
           tags: mizucopo/switchbot-exporter:${{ steps.image-state.outputs.image_tag }}
       - name: Verify published image
         env:
