@@ -111,10 +111,6 @@ bash tests/docker_smoke.sh switchbot-exporter:develop
 
 リリース分類は [CONTRIBUTING.md](CONTRIBUTING.md)、採番・公開は [docs/release.md](docs/release.md) を参照してください。
 
-## Contact
-
-質問等は X ([@mizu_copo](https://twitter.com/mizu_copo)) まで。
-
 ## License
 
 MIT。詳細は [LICENSE](LICENSE) を参照してください。
