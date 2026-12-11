@@ -7,6 +7,24 @@ SwitchBot API のステータスを Prometheus に公開する Rust 製 exporter
 
 Docker image に加え、GitHub Release で Linux x64・Windows x64/ARM64・macOS ARM64 の実行バイナリを配布します。[バイナリの導入・設定・停止](docs/native-distribution.md)と[対応機種・メトリクス・HTTP 仕様](docs/exporter.md)を参照してください。
 
+### 1. Docker 用の設定を用意する
+
+作業ディレクトリを作り、GitHub の [env.example](env.example) をダウンロードして、同じディレクトリに `.env` を作ります。
+
+```sh
+mkdir -p switchbot-exporter
+cd switchbot-exporter
+curl --fail --location --output env.example \
+  https://raw.githubusercontent.com/mizucopo/switchbot-exporter/main/env.example
+cp -i env.example .env
+```
+
+[SwitchBot 公式の手順](https://github.com/OpenWonderLabs/SwitchBotAPI#getting-started)に沿ってアプリで API トークンとシークレットを取得します。`.env` を編集し、必須項目の `SWITCHBOT_API_TOKEN` と `SWITCHBOT_API_SECRET` の値を置き換えて保存してください。認証情報を含む `.env` はコミットしたり公開したりしないでください。
+
+### 2. Docker イメージを取得して起動する
+
+`.env` を保存した作業ディレクトリで、次のコマンドを実行します。`--env-file .env` はホスト側のこのディレクトリにある `.env` を読み込みます。
+
 ```sh
 docker pull mizucopo/switchbot-exporter:latest
 docker run --rm -d \
@@ -15,7 +33,21 @@ docker run --rm -d \
   mizucopo/switchbot-exporter:latest
 ```
 
-`env.example` を `.env` にコピーして認証情報を設定します。環境変数が `.env` の値より優先されます。
+`.env` で `SERVER_PORT` を変更した場合は、`-p 9171:9171` の右側を同じポート番号に変更してください。
+
+### 3. メトリクスを確認する
+
+```sh
+curl -i http://localhost:9171/metrics
+```
+
+- HTTP 200 で `switchbot_device_battery{...} 95` のように `switchbot_device_` から始まるサンプル行があれば、メトリクスを取得できています。
+- 取得対象の端末がない場合など、返せる測定値がなければ HTTP 200 で `# HELP` と `# TYPE` の行だけが返ります。
+- 設定不備や API 認証エラーなどで取得全体に失敗すると HTTP 500 が返ります。原因の切り分けは [失敗時の応答と cache の扱い](docs/exporter.md#失敗時の応答)を参照してください。
+
+### 設定項目
+
+環境変数が `.env` の値より優先されます。
 実行時の working directory から親へ探索し、最初に見つかった `.env` を読み込みます。
 Docker では `--env-file` を使うか、`/app/.env` にファイルを mount します。
 
@@ -34,7 +66,7 @@ Docker では `--env-file` を使うか、`/app/.env` にファイルを mount �
 proxy は `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`（小文字表記も可）をプロセス環境から読み込みます。Docker の `--env-file` や shell の `export` で渡してください。独自 CA を使う場合は PEM bundle ファイルを container 内へ mount し、そのパスを指定します。CA directory は指定できません。
 
 認証情報は最初の取得時に読み込みます。端末ごとの取得・変換に失敗しても残りの端末を取得し、正常端末のメトリクスを HTTP 200 で返します。失敗端末の値は欠測となり、0 や期限切れの過去値では補完しません。欠測端末数は標準エラーへ記録します。
-設定異常・一覧取得失敗・HTTP 401/403・全対象端末の取得失敗は HTTP 500 の固定本文を返します。対象端末ゼロは HELP / TYPE だけの HTTP 200 です。[失敗時の応答と cache の扱い](docs/exporter.md#失敗時の応答)を参照してください。認証なしでも exporter の起動・help・version 確認はできます。
+認証なしでも exporter の起動・help・version 確認はできます。
 cache は単一プロセス内で共有され、同時 scrape の API 取得は直列化されます。cache hit では待機も API 呼び出しも行いません。再起動時には cache が空になります。
 
 ## ローカル実行
@@ -78,10 +110,6 @@ bash tests/docker_smoke.sh switchbot-exporter:develop
 ```
 
 リリース分類は [CONTRIBUTING.md](CONTRIBUTING.md)、採番・公開は [docs/release.md](docs/release.md) を参照してください。
-
-## Contact
-
-質問等は X ([@mizu_copo](https://twitter.com/mizu_copo)) まで。
 
 ## License
 
