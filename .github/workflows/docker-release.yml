@@ -124,8 +124,27 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  docker-release-checks:
+    needs: prepare
+    env:
+      RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+    if: needs.prepare.outputs.publish == 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout numbering commit for project checks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
+          persist-credentials: false
+      - name: Run repository release checks
+        if: needs.prepare.outputs.finalized != 'true' && hashFiles('tests/docker_release_checks.sh') != ''
+        timeout-minutes: 10
+        run: bash -- tests/docker_release_checks.sh
+
   release:
-    needs: [prepare, rust-builds]
+    needs: [prepare, rust-builds, docker-release-checks]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     outputs:
@@ -381,25 +400,18 @@ jobs:
         if: steps.release-state.outputs.tag_exists != 'true'
         env:
           DIGEST: ${{ steps.verified-image.outputs.digest }}
-          DOCKER_RELEASE_ADDITIONAL_SMOKES: "[[\"switchbot-exporter\", \"--help\"]]"
-          DOCKER_RELEASE_SMOKE_SCRIPT: "tests/docker_smoke.sh"
-
         run: |
           image="mizucopo/switchbot-exporter@$DIGEST"
           docker pull "$image"
           docker tag "$image" release-check
           docker run --rm --network none release-check switchbot-exporter --version
-          python3 - <<'PY'
-          import json, os, subprocess
-          for argv in json.loads(os.environ["DOCKER_RELEASE_ADDITIONAL_SMOKES"]):
-              subprocess.run(
-                  ["docker", "run", "--rm", "--network", "none", "--", "release-check", *argv],
-                  check=True,
-              )
-          PY
-          env -u GH_TOKEN -u DOCKERHUB_TOKEN -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
-            bash "./$DOCKER_RELEASE_SMOKE_SCRIPT" release-check
-
+      - name: Run repository Docker smoke tests
+        if: steps.release-state.outputs.tag_exists != 'true' && hashFiles('tests/docker_smoke.sh') != ''
+        timeout-minutes: 10
+        run: |
+          env -u GH_TOKEN -u GITHUB_TOKEN -u DOCKERHUB_TOKEN -u DOCKER_TOKEN \
+            -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+            bash -- tests/docker_smoke.sh release-check
       - name: Finalize Git tag and publish verified image
         env:
           GH_TOKEN: ${{ github.token }}
