@@ -38,7 +38,7 @@ project_description: Prometheus SwitchBot Exporter
 project_name: switchbot-exporter
 project_version: 2.0.18
 rust_cli_release_profile: thin-lto-strip
-rust_native_pr_packaged_smoke: .github/scripts/release_smoke.py
+rust_native_pr_packaged_smoke: tests/release_smoke.py
 rust_quality_build_release: true
 rust_quality_ffmpeg: false
 rust_quality_gate: cargo
@@ -49,7 +49,7 @@ rust_release_targets:
 - x86_64-pc-windows-msvc
 - aarch64-pc-windows-msvc
 - aarch64-apple-darwin
-rust_release_verify_existing_script: .github/scripts/release_smoke.py
+rust_release_verify_existing_script: tests/release_smoke.py
 rust_version: 1.94.0
 use_aws_ecr: false
 use_chrome_extension: false

@@ -114,7 +114,7 @@ jobs:
         if: needs.prepare.outputs.finalized != 'true'
         env:
           RUST_RELEASE_DIR: ${{ runner.temp }}/rust-release
-          RUST_RELEASE_VERIFY_SCRIPT: ".github/scripts/release_smoke.py"
+          RUST_RELEASE_VERIFY_SCRIPT: "tests/release_smoke.py"
         run: python -I "./$RUST_RELEASE_VERIFY_SCRIPT" --target "$RUST_RELEASE_TARGET" --output "$RUST_RELEASE_DIR" --verify-existing
       - name: Retain verified Rust distribution
         if: needs.prepare.outputs.finalized != 'true'
