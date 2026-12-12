@@ -22,7 +22,7 @@ project_name: switchbot-exporter
 project_version: 2.0.18
 release_type: docker
 rust_quality_ffmpeg: false
-rust_version: 1.94.0
+rust_version: stable
 use_aws_ecr: false
 use_chrome_extension: false
 use_docker: true
