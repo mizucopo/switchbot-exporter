@@ -99,13 +99,12 @@ Rust 品質チェックと採番・公開は repo-template の生成物を使用
 
 Docker は builder と runtime の両方で Alpine Linux / musl を使い、`linux/amd64` と `linux/arm64` に対応します。Rust と Alpine のタグは [Dockerfile](Dockerfile) で管理します。builder は rustls の暗号処理に使う AWS-LC のために C/C++ ビルドツールを含みます。runtime は CA 証明書と timezone data を含み、`Asia/Tokyo`、作業ディレクトリ `/app`、既定 CMD `switchbot-exporter exporter` を設定します。
 
-PR CI は両方の native runner で、外部ネットワークを無効にしたmusl版の統合テストとruntime imageのsmokeを実行します。統合テストはローカルHTTPS・独自CA・proxyも確認します。runtime smoke は BusyBox の sh / nc を使います。ビルド用ツールとテスト用fixtureは配布imageには含みません。
+PR CI は両方の native runner で、外部ネットワークを無効にしたmusl版の統合テストとruntime imageのsmokeを実行します。統合テストはローカルHTTPS・独自CA・proxyも確認します。PR と公開時の起動検査は共通の `tests/docker_smoke.sh` で実行し、BusyBox の sh / nc を使います。ビルド用ツールとテスト用fixtureは配布imageには含みません。
 
 ```sh
 docker build --check .
 docker build --target test .
 docker build -t switchbot-exporter:develop .
-docker run --rm --network none switchbot-exporter:develop switchbot-exporter --version
 bash tests/docker_smoke.sh switchbot-exporter:develop
 ```
 

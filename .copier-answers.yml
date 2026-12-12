@@ -1,4 +1,4 @@
-_commit: 6136b31
+_commit: 4afca0b
 _src_path: git@github.com:mizucopo/repo-template.git
 author_email: mizu.copo@gmail.com
 author_name: みず
@@ -8,17 +8,15 @@ docker_build_context_rules:
 - '!tests/*.rs'
 - '!tests/fixtures/'
 - '!tests/fixtures/**'
-docker_project_version_scheme: semver
-docker_quality_arm_mode: native
-docker_quality_platforms:
-- linux/amd64
-- linux/arm64
+docker_quality_targets:
+- amd64
+- arm64-native
 docker_registry: mizucopo
 docker_release_platforms:
 - linux/amd64
 - linux/arm64
 docker_release_tag_prefix: ''
-docker_smoke_command: switchbot-exporter --version
+docker_version_scheme: semver
 project_description: Prometheus SwitchBot Exporter
 project_name: switchbot-exporter
 project_version: 2.0.18
