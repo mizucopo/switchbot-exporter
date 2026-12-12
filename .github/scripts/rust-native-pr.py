@@ -363,7 +363,7 @@ def rust_deliverables(git, plan, release_sha, directory):
     return deliverables
 
 CONFIGURED_TARGETS = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc", "aarch64-apple-darwin"]
-PACKAGED_SMOKE = ".github/scripts/release_smoke.py"
+PACKAGED_SMOKE = "tests/release_smoke.py"
 
 
 def configured_spec(root):

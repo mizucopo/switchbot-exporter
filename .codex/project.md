@@ -41,4 +41,4 @@
 - Run the Rust quality gate with `--locked` for Clippy and tests, then run `cargo build --release --locked`.
 - Keep configuration, metrics, API access, HTTP handling, and CLI in separate Rust modules. Use local HTTP mocks and virtual-time checks for TTL and delay.
 - Preserve the template-managed release controller. Its regression tests belong in `repo-template`.
-- Keep packaged exporter checks in `.github/scripts/release_smoke.py`. It uses only the standard library to verify the CLI, configuration, mock API, TLS/proxy, HTTP, and shutdown on each native distribution target.
+- Keep packaged exporter checks in `tests/release_smoke.py`. It uses only the standard library to verify the CLI, configuration, mock API, TLS/proxy, HTTP, and shutdown on each native distribution target.
