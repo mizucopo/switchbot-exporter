@@ -15,7 +15,7 @@ RUN cargo fetch --locked
 RUN --network=none cargo test --locked --offline --all-targets --all-features
 
 # 実行ステージ
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates tzdata \
   && ln -snf /usr/share/zoneinfo/Asia/Tokyo /etc/localtime \
