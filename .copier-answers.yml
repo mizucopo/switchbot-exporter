@@ -1,4 +1,4 @@
-_commit: 74571ef
+_commit: aebe996
 _src_path: git@github.com:mizucopo/repo-template.git
 author_email: mizu.copo@gmail.com
 author_name: みず
@@ -37,7 +37,6 @@ dockerfile_path: Dockerfile
 project_description: Prometheus SwitchBot Exporter
 project_name: switchbot-exporter
 project_version: 2.0.18
-repo_template_policy_ruleset_source: false
 rust_cli_release_profile: thin-lto-strip
 rust_native_pr_packaged_smoke: .github/scripts/release_smoke.py
 rust_quality_build_release: true
