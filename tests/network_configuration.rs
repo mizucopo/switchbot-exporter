@@ -160,7 +160,7 @@ async fn serve_tunnel(
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/tls")
+        .join("tests/fixtures/public/tls")
         .join(name)
 }
 
