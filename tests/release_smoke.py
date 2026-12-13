@@ -82,8 +82,8 @@ class MockProxy(socketserver.ThreadingTCPServer):
         self.resume = threading.Event()
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(
-            ROOT / "tests/fixtures/tls/distribution.pem",
-            ROOT / "tests/fixtures/tls/distribution-key.pem",
+            ROOT / "tests/fixtures/public/tls/distribution.pem",
+            ROOT / "tests/fixtures/public/tls/distribution-key.pem",
         )
         super().__init__(("127.0.0.1", 0), ProxyHandler)
 
@@ -267,7 +267,7 @@ def exporter_smoke(binary: Path, directory: Path, mode: str) -> None:
     nested.mkdir(parents=True)
     (case.parent / ".env").write_text("SWITCHBOT_API_SECRET=wrong-parent\n")
     ca = case / "テスト CA.pem"
-    shutil.copyfile(ROOT / "tests/fixtures/tls/distribution-ca.pem", ca)
+    shutil.copyfile(ROOT / "tests/fixtures/public/tls/distribution-ca.pem", ca)
     (case / ".env").write_bytes(
         (
             "SERVER_PORT=invalid-dotenv-port\r\nSWITCHBOT_API_TOKEN=wrong-dotenv\r\n"
