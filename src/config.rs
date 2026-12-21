@@ -9,13 +9,10 @@ use anyhow::{Context, Result, bail};
 
 pub type Values = HashMap<String, String>;
 
-const LEGACY_CACHE_DIR: &str = "CACHE_DIR";
-
-const API_SETTINGS: [&str; 8] = [
+const API_SETTINGS: [&str; 7] = [
     "SWITCHBOT_API_TOKEN",
     "SWITCHBOT_API_SECRET",
     "CACHE_EXPIRE_SECOND",
-    LEGACY_CACHE_DIR,
     "DELAY_SECOND",
     "API_TIMEOUT_SECOND",
     "REQUESTS_CA_BUNDLE",
@@ -52,14 +49,12 @@ impl Config {
             .trim()
             .parse()
             .context("CACHE_EXPIRE_SECOND must be an integer")?;
-        // 旧設定で明示的に空欄にした場合だけ、正の TTL でも無効のままにする。
-        let legacy_cache_disabled = values.get(LEGACY_CACHE_DIR).is_some_and(String::is_empty);
         let delay = duration(values, "DELAY_SECOND", "1", true)?;
         let api_timeout = duration(values, "API_TIMEOUT_SECOND", "30", false)?;
         Ok(Self {
             api_token: required("SWITCHBOT_API_TOKEN")?,
             api_secret: required("SWITCHBOT_API_SECRET")?,
-            cache_enabled: ttl > 0 && !legacy_cache_disabled,
+            cache_enabled: ttl > 0,
             cache_ttl: Duration::from_secs(ttl.max(0) as u64),
             delay,
             api_timeout,

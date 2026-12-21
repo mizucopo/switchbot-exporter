@@ -40,7 +40,6 @@ PRIVATE_DETAILS = (
     f"raw-upstream-detail {TOKEN} {PUBLIC_TEST_HMAC_INPUT} "
     f"{PRIVATE_DEVICE_ID} {PRIVATE_DEVICE_NAME}"
 )
-UNCACHED_MODES = ("cache-disabled", "legacy-cache-disabled")
 DIAGNOSTIC_MODES = (
     "invalid-list-string",
     "invalid-list-array",
@@ -270,7 +269,6 @@ def exporter_smoke(binary: Path, directory: Path, mode: str) -> None:
     ca = case / "テスト CA.pem"
     shutil.copyfile(ROOT / "tests/fixtures/public/tls/distribution-ca.pem", ca)
     ttl = 0 if mode == "cache-disabled" else 600
-    legacy_setting = "CACHE_DIR=\r\n" if mode == "legacy-cache-disabled" else ""
     timeout = 0.2 if mode == "timeout" else 5
     (case / ".env").write_bytes(
         (
@@ -279,7 +277,6 @@ def exporter_smoke(binary: Path, directory: Path, mode: str) -> None:
             f"REQUESTS_CA_BUNDLE='{ca}'\r\n"
             "CURL_CA_BUNDLE=missing-fallback.pem\r\nDELAY_SECOND=0\r\n"
             f"CACHE_EXPIRE_SECOND={ttl}\r\n"
-            f"{legacy_setting}"
             f"API_TIMEOUT_SECOND={timeout}\r\n"
         ).encode()
     )
@@ -343,7 +340,7 @@ def exporter_smoke(binary: Path, directory: Path, mode: str) -> None:
             else:
                 status, body = scrape()
             # Assert
-            if mode in ("success", *UNCACHED_MODES, "partial", "drain"):
+            if mode in ("success", "cache-disabled", "partial", "drain"):
                 require(status == 200, f"mock HTTP status: {status}: {body}")
                 check_metrics(body)
                 require("failed-device" not in body, "failed device is omitted")
@@ -374,7 +371,7 @@ def exporter_smoke(binary: Path, directory: Path, mode: str) -> None:
                     require(output.stdout == b"", "failed CLI has no data output")
                     require(bool(output.stderr), "CLI retains a failure diagnostic")
                     check_diagnostic_privacy(output.stderr.decode())
-            if mode in UNCACHED_MODES:
+            if mode == "cache-disabled":
                 require(scrape() == (200, body), "second uncached scrape")
                 require(
                     proxy.paths == ["/v1.1/devices", "/v1.1/devices/mock-device/status"] * 2,
@@ -488,7 +485,7 @@ def main() -> None:
         )
         for mode in (
             "success",
-            *UNCACHED_MODES,
+            "cache-disabled",
             "partial",
             "error",
             "timeout",

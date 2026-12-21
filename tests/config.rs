@@ -127,19 +127,16 @@ fn non_positive_ttl_disables_cache() {
     }
 }
 
-/// 旧設定の空欄によるキャッシュ無効化が維持されること。
-/// Arrange: CACHE_DIR の未指定・空欄・非空と有効期間の組み合わせが用意されること。
+/// 廃止された CACHE_DIR が空欄でも有効期間だけでキャッシュが制御されること。
+/// Arrange: 空欄の旧設定と既定または明示的な有効期間が用意されること。
 /// Act: 各設定が読み込まれること。
-/// Assert: 空欄では常に無効化され、未指定と非空では有効期間だけで判定されること。
+/// Assert: 既定値と正の秒数ではキャッシュが有効化されること。
 #[test]
-fn only_an_empty_legacy_cache_dir_overrides_a_positive_ttl() {
+fn empty_cache_dir_no_longer_disables_cache() {
     // Arrange
-    for (settings, enabled) in [
-        ("CACHE_EXPIRE_SECOND=60", true),
-        ("CACHE_DIR=", false),
-        ("CACHE_DIR=\nCACHE_EXPIRE_SECOND=60", false),
-        ("CACHE_DIR=unused\nCACHE_EXPIRE_SECOND=60", true),
-        ("CACHE_DIR=unused\nCACHE_EXPIRE_SECOND=0", false),
+    for (settings, ttl) in [
+        ("CACHE_DIR=", 600),
+        ("CACHE_DIR=\nCACHE_EXPIRE_SECOND=60", 60),
     ] {
         let mut values = credentials();
         values.extend(parse_env(settings));
@@ -148,7 +145,8 @@ fn only_an_empty_legacy_cache_dir_overrides_a_positive_ttl() {
         let config = Config::from_values(&values).unwrap();
 
         // Assert
-        assert_eq!(config.cache_enabled, enabled, "{settings}");
+        assert!(config.cache_enabled, "{settings}");
+        assert_eq!(config.cache_ttl, Duration::from_secs(ttl));
     }
 }
 
@@ -425,8 +423,6 @@ fn non_unicode_api_overrides_never_fall_back_to_dotenv_or_default() {
         "CACHE_EXPIRE_SECOND",
         "DELAY_SECOND",
         "API_TIMEOUT_SECOND",
-        // 旧設定でも非 UTF-8 値を拒否する互換性を確認する。
-        "CACHE_DIR",
     ] {
         let environment = [(key, non_unicode_setting_value())];
 
@@ -569,16 +565,19 @@ fn server_port_defers_validation_of_api_configuration() {
     assert_configuration_probe(output);
 }
 
-/// API 設定読み込み時には未使用 port の非 UTF-8 値が無視されること。
-/// Arrange: 正常な API 設定と非 UTF-8 の SERVER_PORT が設定されること。
+/// API 設定の読み込み時に未使用の環境変数の非 UTF-8 値が無視されること。
+/// Arrange: 正常な API 設定と非 UTF-8 の SERVER_PORT・廃止済みの CACHE_DIR が用意されること。
 /// Act: 子プロセスから公開 Config::load が読み込まれること。
 /// Assert: server 起動を必要としない API 設定が正常に返されること。
 #[cfg(unix)]
 #[test]
-fn api_configuration_does_not_validate_an_unused_server_port() {
+fn api_configuration_ignores_non_unicode_values_of_unused_settings() {
     // Arrange
     let directory = configuration_directory(true);
-    let environment = [("SERVER_PORT", non_unicode_setting_value())];
+    let environment = [
+        ("SERVER_PORT", non_unicode_setting_value()),
+        ("CACHE_DIR", non_unicode_setting_value()),
+    ];
 
     // Act
     let output = configuration_probe(&directory.0, "api", None, &environment);
