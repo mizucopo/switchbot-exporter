@@ -56,8 +56,7 @@ Docker では `--env-file` を使うか、`/app/.env` にファイルを mount �
 | `SWITCHBOT_API_TOKEN` | ◯ | — | SwitchBot API token |
 | `SWITCHBOT_API_SECRET` | ◯ | — | SwitchBot API secret |
 | `SERVER_PORT` | | `9171` | `0.0.0.0` で listen する port。Docker でも適用 |
-| `CACHE_DIR` | | `/tmp/switchbot` | 空文字ならメモリ cache 無効。非空値のパスは使用せず、ディスクには書き込まない |
-| `CACHE_EXPIRE_SECOND` | | `600` | URL ごとの共有メモリ cache TTL。0 以下なら cache 無効 |
+| `CACHE_EXPIRE_SECOND` | | `600` | URL ごとのメモリキャッシュの有効期間（秒）。正の整数で有効、0 以下で無効 |
 | `DELAY_SECOND` | | `1` | 成功した API GET の後の待機秒数。小数・0 を指定可能 |
 | `API_TIMEOUT_SECOND` | | `30` | API GET の送信から本文受信までの timeout 秒数。正の有限値 |
 | `REQUESTS_CA_BUNDLE` | | 未設定 | HTTPS 検証に使う PEM CA bundle ファイル。指定時はこの bundle のみを信頼 |
@@ -67,7 +66,12 @@ proxy は `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`（小文字表
 
 認証情報は最初の取得時に読み込みます。端末ごとの取得・変換に失敗しても残りの端末を取得し、正常端末のメトリクスを HTTP 200 で返します。失敗端末の値は欠測となり、0 や期限切れの過去値では補完しません。欠測端末数は標準エラーへ記録します。
 認証なしでも exporter の起動・help・version 確認はできます。
-cache は単一プロセス内で共有され、同時 scrape の API 取得は直列化されます。cache hit では待機も API 呼び出しも行いません。再起動時には cache が空になります。
+キャッシュはプロセス内のメモリで共有され、再起動すると空になります。同時に複数の scrape があった場合、API へのアクセスは直列化されます。キャッシュの有効期間内は待機も API 呼び出しも行いません。
+
+### 旧キャッシュ設定からの移行
+
+- `CACHE_DIR=` を空欄で使っていた場合は、その行を削除し、`CACHE_EXPIRE_SECOND=0` に設定してください。互換性のため、空欄の `CACHE_DIR` が残っている間は、正の秒数を指定してもキャッシュは無効です。
+- `CACHE_DIR` に値がある場合は、その設定を削除できます。ディスクには保存しないため、パスの移行は不要です。
 
 ## ローカル実行
 

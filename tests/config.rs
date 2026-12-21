@@ -107,26 +107,48 @@ fn defined_empty_credentials_are_preserved() {
     assert!(config.api_secret.is_empty());
 }
 
-/// 空の cache directory と正でない TTL でキャッシュが無効になること。
-/// Arrange: 既存のキャッシュ無効化設定が用意されること。
+/// 有効期間が 0 秒以下ならキャッシュが無効化されること。
+/// Arrange: 有効期間に 0 と負の秒数が指定されること。
 /// Act: 各設定が読み込まれること。
-/// Assert: 永続キャッシュを利用せず無効状態が返されること。
+/// Assert: いずれもキャッシュが無効化されること。
 #[test]
-fn cache_can_be_disabled_with_empty_directory_or_non_positive_ttl() {
+fn non_positive_ttl_disables_cache() {
     // Arrange
-    for (key, value) in [
-        ("CACHE_DIR", ""),
-        ("CACHE_EXPIRE_SECOND", "0"),
-        ("CACHE_EXPIRE_SECOND", "-1"),
-    ] {
+    for ttl in ["0", "-1"] {
         let mut values = credentials();
-        values.insert(key.to_owned(), value.to_owned());
+        values.insert("CACHE_EXPIRE_SECOND".to_owned(), ttl.to_owned());
 
         // Act
         let config = Config::from_values(&values).unwrap();
 
         // Assert
         assert!(!config.cache_enabled);
+        assert_eq!(config.cache_ttl, Duration::ZERO);
+    }
+}
+
+/// 旧設定の空欄によるキャッシュ無効化が維持されること。
+/// Arrange: CACHE_DIR の未指定・空欄・非空と有効期間の組み合わせが用意されること。
+/// Act: 各設定が読み込まれること。
+/// Assert: 空欄では常に無効化され、未指定と非空では有効期間だけで判定されること。
+#[test]
+fn only_an_empty_legacy_cache_dir_overrides_a_positive_ttl() {
+    // Arrange
+    for (settings, enabled) in [
+        ("CACHE_EXPIRE_SECOND=60", true),
+        ("CACHE_DIR=", false),
+        ("CACHE_DIR=\nCACHE_EXPIRE_SECOND=60", false),
+        ("CACHE_DIR=unused\nCACHE_EXPIRE_SECOND=60", true),
+        ("CACHE_DIR=unused\nCACHE_EXPIRE_SECOND=0", false),
+    ] {
+        let mut values = credentials();
+        values.extend(parse_env(settings));
+
+        // Act
+        let config = Config::from_values(&values).unwrap();
+
+        // Assert
+        assert_eq!(config.cache_enabled, enabled, "{settings}");
     }
 }
 
@@ -400,10 +422,11 @@ fn non_unicode_api_overrides_never_fall_back_to_dotenv_or_default() {
     for key in [
         "SWITCHBOT_API_TOKEN",
         "SWITCHBOT_API_SECRET",
-        "CACHE_DIR",
         "CACHE_EXPIRE_SECOND",
         "DELAY_SECOND",
         "API_TIMEOUT_SECOND",
+        // 旧設定でも非 UTF-8 値を拒否する互換性を確認する。
+        "CACHE_DIR",
     ] {
         let environment = [(key, non_unicode_setting_value())];
 

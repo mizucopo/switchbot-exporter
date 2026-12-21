@@ -51,7 +51,9 @@ export SERVER_PORT=9171
 ./switchbot-exporter exporter
 ```
 
-`http://localhost:9171/metrics` をPrometheusでscrapeします。`SERVER_PORT` は `0.0.0.0` でlistenするportです。設定一覧とHTTP 500の扱いは[README](../README.md#利用方法)を参照してください。`CACHE_DIR` が空文字ならメモリcacheを無効にします。非空値のパスは使用せず、Windowsでも `/tmp/switchbot` へファイルを書きません。
+`http://localhost:9171/metrics` をPrometheusでscrapeします。`SERVER_PORT` は `0.0.0.0` でlistenするportです。設定一覧とHTTP 500の扱いは[README](../README.md#利用方法)を参照してください。
+
+メモリキャッシュの有効期間は `CACHE_EXPIRE_SECOND` に秒単位で指定します。既定値は 600 秒で、正の整数で有効、0 以下で無効です。保存先の指定は不要です。旧設定を使っている場合は[移行手順](../README.md#旧キャッシュ設定からの移行)を参照してください。
 
 TLSはRustlsを使います。通常のHTTPS検証に加え、独自CAを使う場合は `REQUESTS_CA_BUNDLE`（空・未設定なら `CURL_CA_BUNDLE`）にPEMファイルのパスを指定します。指定時はそのbundleのみを信頼します。パスはプロセスの作業ディレクトリに対する相対パス、または絶対パスです。空白・日本語を含むパスも使え、`.env` は `REQUESTS_CA_BUNDLE='C:\certs with spaces\CA.pem'` のように引用します。shellの `~` や変数は `.env` 内では展開されません。
 
