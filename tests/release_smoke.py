@@ -268,37 +268,20 @@ def exporter_smoke(binary: Path, directory: Path, mode: str) -> None:
     (case.parent / ".env").write_text("SWITCHBOT_API_SECRET=wrong-parent\n")
     ca = case / "テスト CA.pem"
     shutil.copyfile(ROOT / "tests/fixtures/public/tls/distribution-ca.pem", ca)
+    ttl = 0 if mode == "cache-disabled" else 600
+    timeout = 0.2 if mode == "timeout" else 5
     (case / ".env").write_bytes(
         (
             "SERVER_PORT=invalid-dotenv-port\r\nSWITCHBOT_API_TOKEN=wrong-dotenv\r\n"
             f"SWITCHBOT_API_SECRET={PUBLIC_TEST_HMAC_INPUT}\r\n"
             f"REQUESTS_CA_BUNDLE='{ca}'\r\n"
             "CURL_CA_BUNDLE=missing-fallback.pem\r\nDELAY_SECOND=0\r\n"
-            "CACHE_EXPIRE_SECOND=600\r\nAPI_TIMEOUT_SECOND="
-            + ("0.2" if mode == "timeout" else "5")
-            + "\r\n"
+            f"CACHE_EXPIRE_SECOND={ttl}\r\n"
+            f"API_TIMEOUT_SECOND={timeout}\r\n"
         ).encode()
     )
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if key.upper()
-        not in {
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "NO_PROXY",
-            "SWITCHBOT_API_TOKEN",
-            "SWITCHBOT_API_SECRET",
-            "SERVER_PORT",
-            "CACHE_DIR",
-            "CACHE_EXPIRE_SECOND",
-            "DELAY_SECOND",
-            "API_TIMEOUT_SECOND",
-            "REQUESTS_CA_BUNDLE",
-            "CURL_CA_BUNDLE",
-        }
-    }
+    # 親の設定を引き継がず、Windows の Winsock に必要なパスだけを残す。
+    env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -357,7 +340,7 @@ def exporter_smoke(binary: Path, directory: Path, mode: str) -> None:
             else:
                 status, body = scrape()
             # Assert
-            if mode in ("success", "partial", "drain"):
+            if mode in ("success", "cache-disabled", "partial", "drain"):
                 require(status == 200, f"mock HTTP status: {status}: {body}")
                 check_metrics(body)
                 require("failed-device" not in body, "failed device is omitted")
@@ -388,6 +371,12 @@ def exporter_smoke(binary: Path, directory: Path, mode: str) -> None:
                     require(output.stdout == b"", "failed CLI has no data output")
                     require(bool(output.stderr), "CLI retains a failure diagnostic")
                     check_diagnostic_privacy(output.stderr.decode())
+            if mode == "cache-disabled":
+                require(scrape() == (200, body), "second uncached scrape")
+                require(
+                    proxy.paths == ["/v1.1/devices", "/v1.1/devices/mock-device/status"] * 2,
+                    "refetch device list and status",
+                )
             if mode == "success":
                 check_metrics(scrape()[1])
                 require(len(proxy.paths) == 2, "shared cache")
@@ -496,6 +485,7 @@ def main() -> None:
         )
         for mode in (
             "success",
+            "cache-disabled",
             "partial",
             "error",
             "timeout",
