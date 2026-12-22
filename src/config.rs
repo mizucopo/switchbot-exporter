@@ -9,10 +9,9 @@ use anyhow::{Context, Result, bail};
 
 pub type Values = HashMap<String, String>;
 
-const API_SETTINGS: [&str; 8] = [
+const API_SETTINGS: [&str; 7] = [
     "SWITCHBOT_API_TOKEN",
     "SWITCHBOT_API_SECRET",
-    "CACHE_DIR",
     "CACHE_EXPIRE_SECOND",
     "DELAY_SECOND",
     "API_TIMEOUT_SECOND",
@@ -55,7 +54,7 @@ impl Config {
         Ok(Self {
             api_token: required("SWITCHBOT_API_TOKEN")?,
             api_secret: required("SWITCHBOT_API_SECRET")?,
-            cache_enabled: !value(values, "CACHE_DIR", "/tmp/switchbot").is_empty() && ttl > 0,
+            cache_enabled: ttl > 0,
             cache_ttl: Duration::from_secs(ttl.max(0) as u64),
             delay,
             api_timeout,

@@ -494,20 +494,16 @@ async fn cache_reuses_values_through_ttl_and_refreshes_after_expiry() {
     assert_eq!(api.requests().len(), 2);
 }
 
-/// キャッシュ無効時には毎回 API が取得されること。
-/// Arrange: 空の CACHE_DIR と正でない TTL の設定が用意されること。
+/// 有効期間が 0 秒以下なら毎回 API が呼び出されること。
+/// Arrange: 有効期間に 0 と負の秒数が指定されること。
 /// Act: 同じ status が続けて二回取得されること。
-/// Assert: 両方の既存無効化設定で二回の HTTP 呼び出しが行われること。
+/// Assert: どちらの設定でも二回の HTTP 呼び出しが行われること。
 #[tokio::test]
 async fn disabled_cache_never_reuses_a_response() {
     // Arrange
-    for (key, value) in [
-        ("CACHE_DIR", ""),
-        ("CACHE_EXPIRE_SECOND", "0"),
-        ("CACHE_EXPIRE_SECOND", "-1"),
-    ] {
+    for ttl in ["0", "-1"] {
         let mut values = configuration();
-        values.insert(key.to_owned(), value.to_owned());
+        values.insert("CACHE_EXPIRE_SECOND".to_owned(), ttl.to_owned());
         let api = MockApi::new(vec![(
             "/v1.1/devices/meter/status".to_owned(),
             vec![status_response(json!({"battery": 80}))],
@@ -520,7 +516,7 @@ async fn disabled_cache_never_reuses_a_response() {
         client.fetch_device_status("meter").await.unwrap();
 
         // Assert
-        assert_eq!(api.requests().len(), 2, "{key}={value}");
+        assert_eq!(api.requests().len(), 2, "CACHE_EXPIRE_SECOND={ttl}");
     }
 }
 
