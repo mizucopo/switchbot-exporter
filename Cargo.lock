@@ -1361,6 +1361,7 @@ dependencies = [
  "base64",
  "clap",
  "hmac",
+ "httpdate",
  "reqwest",
  "serde",
  "serde_json",

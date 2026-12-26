@@ -2,7 +2,7 @@
 
 Arrange: 共通controllerの配布物と外部接続を行わないloopback proxyが用意されること。
 Act: 展開済みCLIからAPI取得とHTTP scrape、停止が実行されること。
-Assert: checksum・既存メトリクス・設定優先順位・正常終了が確認されること。
+Assert: checksum・端末メトリクス・取得結果の集計・設定優先順位・正常終了が確認されること。
 """
 
 import argparse
@@ -41,6 +41,7 @@ PRIVATE_DETAILS = (
     f"{PRIVATE_DEVICE_ID} {PRIVATE_DEVICE_NAME}"
 )
 DIAGNOSTIC_MODES = (
+    "error",
     "invalid-list-string",
     "invalid-list-array",
     "invalid-json",
@@ -142,6 +143,8 @@ class ProxyHandler(socketserver.BaseRequestHandler):
                             "deviceType": "Meter",
                         },
                     )
+                if proxy.mode == "empty":
+                    body["deviceList"] = []
                 if proxy.mode == "invalid-list-string":
                     body["deviceList"] = PRIVATE_DETAILS
                 if proxy.mode == "invalid-list-array":
@@ -232,7 +235,25 @@ def wait_listening(process: subprocess.Popen[bytes], port: int) -> None:
     raise AssertionError("exporter startup timed out")
 
 
-def check_metrics(body: str) -> None:
+def check_metrics(body: str, mode: str) -> None:
+    successful = 0 if mode == "empty" else 1
+    failed = 1 if mode == "partial" else 0
+    lines = body.splitlines()
+    for suffix, value in (
+        ("target", successful + failed),
+        ("successful", successful),
+        ("failed", failed),
+    ):
+        name = f"switchbot_scrape_devices_{suffix}"
+        require(
+            any(line.startswith(f"# HELP {name} ") for line in lines)
+            and f"# TYPE {name} gauge" in lines
+            and lines.count(f"{name} {value}") == 1,
+            "scrape gauge: " + suffix,
+        )
+    if mode == "empty":
+        require("device_id=" not in body, "no device samples")
+        return
     for suffix, value in (
         ("battery", "88"),
         ("humidity", "55"),
@@ -340,9 +361,9 @@ def exporter_smoke(binary: Path, directory: Path, mode: str) -> None:
             else:
                 status, body = scrape()
             # Assert
-            if mode in ("success", "cache-disabled", "partial", "drain"):
+            if mode in ("success", "cache-disabled", "partial", "empty", "drain"):
                 require(status == 200, f"mock HTTP status: {status}: {body}")
-                check_metrics(body)
+                check_metrics(body, mode)
                 require("failed-device" not in body, "failed device is omitted")
             else:
                 require(
@@ -353,11 +374,12 @@ def exporter_smoke(binary: Path, directory: Path, mode: str) -> None:
                 if mode.startswith("invalid-list-"):
                     require(scrape() == (500, "Internal Server Error"), "retry error")
                     require(len(proxy.paths) == 2, "invalid list is not cached")
-                commands = (
-                    (["metrics"], ["device-status", PRIVATE_DEVICE_ID])
-                    if mode == "private-http-error"
-                    else (["devices"], ["metrics"])
-                )
+                if mode == "private-http-error":
+                    commands = (["metrics"], ["device-status", PRIVATE_DEVICE_ID])
+                elif mode == "error":
+                    commands = (["metrics"],)
+                else:
+                    commands = (["devices"], ["metrics"])
                 for arguments in commands:
                     output = subprocess.run(
                         [str(binary), *arguments],
@@ -378,7 +400,7 @@ def exporter_smoke(binary: Path, directory: Path, mode: str) -> None:
                     "refetch device list and status",
                 )
             if mode == "success":
-                check_metrics(scrape()[1])
+                check_metrics(scrape()[1], mode)
                 require(len(proxy.paths) == 2, "shared cache")
                 require(scrape("HEAD") == (200, ""), "HEAD")
                 require(scrape("OPTIONS") == (200, ""), "OPTIONS")
@@ -391,10 +413,10 @@ def exporter_smoke(binary: Path, directory: Path, mode: str) -> None:
                         [str(binary), *arguments], cwd=nested, env=env, timeout=10
                     ).decode()
                     if arguments == ["metrics"]:
-                        check_metrics(output)
+                        check_metrics(output, mode)
                     else:
                         require(bool(json.loads(output)), "CLI JSON")
-            if mode == "partial":
+            if mode in ("partial", "empty"):
                 output = subprocess.run(
                     [str(binary), "metrics"],
                     cwd=nested,
@@ -403,12 +425,12 @@ def exporter_smoke(binary: Path, directory: Path, mode: str) -> None:
                     capture_output=True,
                     check=True,
                 )
-                check_metrics(output.stdout.decode())
+                check_metrics(output.stdout.decode(), mode)
                 require("failed-device" not in output.stdout.decode(), "CLI omission")
                 require(
-                    "metrics scrape omitted 1 target device(s)"
-                    in output.stderr.decode(),
-                    "CLI partial failure notice",
+                    ("metrics scrape omitted 1 target device(s)" in output.stderr.decode())
+                    == (mode == "partial"),
+                    "CLI reports partial failure only",
                 )
             if mode != "drain":
                 stop(process)
@@ -487,7 +509,7 @@ def main() -> None:
             "success",
             "cache-disabled",
             "partial",
-            "error",
+            "empty",
             "timeout",
             "drain",
             *DIAGNOSTIC_MODES,

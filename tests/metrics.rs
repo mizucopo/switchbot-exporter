@@ -13,12 +13,12 @@ fn status(value: Value) -> Map<String, Value> {
     value.as_object().expect("status は JSON object").clone()
 }
 
-/// 七種類のメトリクス名・型・ラベル・出力順序が維持されること。
+/// 七種類の端末メトリクス名・型・ラベル・出力順序が維持されること。
 /// Arrange: 全メトリクスと対象外フィールドが用意されること。
 /// Act: デバイスのメトリクスが描画されること。
 /// Assert: 定義された Prometheus text 形式で返されること。
 #[test]
-fn all_metric_families_keep_names_types_labels_and_order() {
+fn device_metric_families_keep_names_types_labels_and_order() {
     // Arrange
     let mut metrics = Metrics::default();
     let values = status(json!({
@@ -65,12 +65,12 @@ fn all_metric_families_keep_names_types_labels_and_order() {
     assert_eq!(rendered, expected);
 }
 
-/// 値がない場合にも七種類の HELP と TYPE が返されること。
-/// Arrange: 空のメトリクスが用意されること。
+/// scrape 前は端末メトリクスの定義だけが返されること。
+/// Arrange: 初期状態のメトリクスが用意されること。
 /// Act: メトリクスが描画されること。
-/// Assert: サンプルなしの公開メトリクス定義が返されること。
+/// Assert: 七種類の HELP と TYPE が返され、取得結果の集計は省略されること。
 #[test]
-fn empty_metrics_still_expose_every_family() {
+fn metrics_before_a_scrape_only_expose_device_definitions() {
     // Arrange
     let metrics = Metrics::default();
 
@@ -83,6 +83,7 @@ fn empty_metrics_still_expose_every_family() {
     assert_eq!(rendered.matches(" gauge").count(), 7);
     assert!(!rendered.ends_with('\n'));
     assert!(!rendered.contains("device_id="));
+    assert!(!rendered.contains("switchbot_scrape_"));
 }
 
 /// 引用符・改行・バックスラッシュが両ラベルでエスケープされること。

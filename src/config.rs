@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fs,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -9,11 +10,12 @@ use anyhow::{Context, Result, bail};
 
 pub type Values = HashMap<String, String>;
 
-const API_SETTINGS: [&str; 7] = [
+const API_SETTINGS: [&str; 8] = [
     "SWITCHBOT_API_TOKEN",
     "SWITCHBOT_API_SECRET",
     "CACHE_EXPIRE_SECOND",
     "DELAY_SECOND",
+    "RATE_LIMIT_MAX_SECOND",
     "API_TIMEOUT_SECOND",
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
@@ -26,6 +28,7 @@ pub struct Config {
     pub cache_enabled: bool,
     pub cache_ttl: Duration,
     pub delay: Duration,
+    pub rate_limit_max: Duration,
     pub api_timeout: Duration,
     pub ca_bundle: Option<PathBuf>,
 }
@@ -50,6 +53,10 @@ impl Config {
             .parse()
             .context("CACHE_EXPIRE_SECOND must be an integer")?;
         let delay = duration(values, "DELAY_SECOND", "1", true)?;
+        let rate_limit_max = value(values, "RATE_LIMIT_MAX_SECOND", "3600")
+            .trim()
+            .parse::<NonZeroU32>()
+            .context("RATE_LIMIT_MAX_SECOND must be an integer between 1 and 4294967295")?;
         let api_timeout = duration(values, "API_TIMEOUT_SECOND", "30", false)?;
         Ok(Self {
             api_token: required("SWITCHBOT_API_TOKEN")?,
@@ -57,6 +64,7 @@ impl Config {
             cache_enabled: ttl > 0,
             cache_ttl: Duration::from_secs(ttl.max(0) as u64),
             delay,
+            rate_limit_max: Duration::from_secs(rate_limit_max.get().into()),
             api_timeout,
             ca_bundle: values
                 .get("REQUESTS_CA_BUNDLE")

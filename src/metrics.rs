@@ -18,6 +18,7 @@ const FAMILIES: &[(&str, &str, &str)] = &[
 pub struct Metrics {
     names: HashMap<String, String>,
     samples: [Vec<(String, String)>; FAMILIES.len()],
+    scrape_counts: Option<(usize, usize)>,
 }
 
 impl Default for Metrics {
@@ -25,11 +26,16 @@ impl Default for Metrics {
         Self {
             names: HashMap::new(),
             samples: array::from_fn(|_| Vec::new()),
+            scrape_counts: None,
         }
     }
 }
 
 impl Metrics {
+    pub(crate) fn set_scrape_counts(&mut self, successful: usize, failed: usize) {
+        self.scrape_counts = Some((successful, failed));
+    }
+
     pub fn add(&mut self, device: &Device, status: &Map<String, Value>) -> Result<()> {
         // 端末の全項目を検証してから追加し、不正端末の一部だけを公開しない。
         for &(key, _, _) in FAMILIES {
@@ -70,6 +76,30 @@ impl Metrics {
                     escape_label(id),
                     escape_label(&self.names[id]),
                 ));
+            }
+        }
+        if let Some((successful, failed)) = self.scrape_counts {
+            for (suffix, help, count) in [
+                (
+                    "target",
+                    "Devices targeted by this scrape",
+                    successful + failed,
+                ),
+                (
+                    "successful",
+                    "Devices with a valid status in this scrape",
+                    successful,
+                ),
+                (
+                    "failed",
+                    "Devices missing a valid status in this scrape",
+                    failed,
+                ),
+            ] {
+                let name = format!("switchbot_scrape_devices_{suffix}");
+                lines.push(format!("# HELP {name} {help}"));
+                lines.push(format!("# TYPE {name} gauge"));
+                lines.push(format!("{name} {count}"));
             }
         }
         lines.join("\n")
