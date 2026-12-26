@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fs,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -9,11 +10,14 @@ use anyhow::{Context, Result, bail};
 
 pub type Values = HashMap<String, String>;
 
-const API_SETTINGS: [&str; 7] = [
+pub(crate) const DEFAULT_RATE_LIMIT_MAX: Duration = Duration::from_secs(3600);
+
+const API_SETTINGS: [&str; 8] = [
     "SWITCHBOT_API_TOKEN",
     "SWITCHBOT_API_SECRET",
     "CACHE_EXPIRE_SECOND",
     "DELAY_SECOND",
+    "RATE_LIMIT_MAX_SECOND",
     "API_TIMEOUT_SECOND",
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
@@ -32,10 +36,7 @@ pub struct Config {
 
 impl Config {
     pub fn load(directory: &Path) -> Result<Self> {
-        Self::from_values(&load_values_with_validation(directory, |name, values| {
-            API_SETTINGS.contains(&name)
-                && (name != "CURL_CA_BUNDLE" || value(values, "REQUESTS_CA_BUNDLE", "").is_empty())
-        })?)
+        Self::from_values(&load_api_values(directory)?)
     }
 
     pub fn from_values(values: &Values) -> Result<Self> {
@@ -65,6 +66,25 @@ impl Config {
                 .map(PathBuf::from),
         })
     }
+}
+
+pub(crate) fn load_api_values(directory: &Path) -> Result<Values> {
+    load_values_with_validation(directory, |name, values| {
+        API_SETTINGS.contains(&name)
+            && (name != "CURL_CA_BUNDLE" || value(values, "REQUESTS_CA_BUNDLE", "").is_empty())
+    })
+}
+
+// Config の公開フィールドを変えず、同じ設定値から利用制限の上限を読み取る。
+pub fn rate_limit_max(values: &Values) -> Result<Duration> {
+    let Some(raw) = values.get("RATE_LIMIT_MAX_SECOND") else {
+        return Ok(DEFAULT_RATE_LIMIT_MAX);
+    };
+    let seconds = raw
+        .trim()
+        .parse::<NonZeroU32>()
+        .context("RATE_LIMIT_MAX_SECOND must be an integer between 1 and 4294967295")?;
+    Ok(Duration::from_secs(seconds.get().into()))
 }
 
 fn value<'a>(values: &'a Values, name: &str, default: &'a str) -> &'a str {

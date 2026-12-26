@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 use axum::{Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
 use tokio::sync::Mutex;
 
-use crate::{config::Config, switchbot::Switchbot};
+use crate::switchbot::Switchbot;
 
 struct AppState {
     client: Mutex<Option<Switchbot>>,
@@ -24,7 +24,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut client = state.client.lock().await;
     let result = async {
         if client.is_none() {
-            *client = Some(Switchbot::new(Config::load(&state.config_directory)?)?);
+            *client = Some(Switchbot::load(&state.config_directory)?);
         }
         client
             .as_mut()

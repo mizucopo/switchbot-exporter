@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use switchbot_exporter::config::{Config, Values, load_values, parse_env};
+use switchbot_exporter::config::{Config, Values, load_values, parse_env, rate_limit_max};
 
 #[cfg(unix)]
 use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::Path, process::Command};
@@ -42,10 +42,10 @@ fn credentials() -> Values {
     ])
 }
 
-/// 既存の既定設定と追加された API timeout が読み込まれること。
+/// API 取得の既定設定が読み込まれること。
 /// Arrange: 必須の認証値だけが用意されること。
 /// Act: 設定が生成されること。
-/// Assert: cache 600 秒・delay 1 秒・timeout 30 秒が返されること。
+/// Assert: cache 600 秒・delay 1 秒・利用制限上限 3600 秒・timeout 30 秒が返されること。
 #[test]
 fn defaults_preserve_cache_and_request_delay() {
     // Arrange
@@ -60,6 +60,7 @@ fn defaults_preserve_cache_and_request_delay() {
     assert!(config.cache_enabled);
     assert_eq!(config.cache_ttl, Duration::from_secs(600));
     assert_eq!(config.delay, Duration::from_secs(1));
+    assert_eq!(rate_limit_max(&values).unwrap(), Duration::from_secs(3600));
     assert_eq!(config.api_timeout, Duration::from_secs(30));
 }
 
@@ -161,6 +162,7 @@ fn fractional_delays_and_custom_ttl_are_supported() {
     values.extend([
         ("CACHE_EXPIRE_SECOND".to_owned(), "300".to_owned()),
         ("DELAY_SECOND".to_owned(), "0.5".to_owned()),
+        ("RATE_LIMIT_MAX_SECOND".to_owned(), "120".to_owned()),
         ("API_TIMEOUT_SECOND".to_owned(), "2.5".to_owned()),
     ]);
 
@@ -170,6 +172,7 @@ fn fractional_delays_and_custom_ttl_are_supported() {
     // Assert
     assert_eq!(config.cache_ttl, Duration::from_secs(300));
     assert_eq!(config.delay, Duration::from_millis(500));
+    assert_eq!(rate_limit_max(&values).unwrap(), Duration::from_secs(120));
     assert_eq!(config.api_timeout, Duration::from_millis(2500));
 }
 
@@ -203,6 +206,24 @@ fn invalid_numeric_settings_are_rejected() {
 
         // Assert
         assert!(error.to_string().contains(key), "{key}={value}");
+    }
+}
+
+/// 利用制限の上限に正の整数秒だけが受け付けられること。
+/// Arrange: ゼロ・負数・小数・範囲外の秒数が用意されること。
+/// Act: 利用制限の上限が読み込まれること。
+/// Assert: 設定名を含むエラーが返されること。
+#[test]
+fn rate_limit_cap_rejects_invalid_seconds() {
+    // Arrange
+    for raw in ["0", "-1", "1.5", "4294967296"] {
+        let values = Values::from([("RATE_LIMIT_MAX_SECOND".to_owned(), raw.to_owned())]);
+
+        // Act
+        let error = rate_limit_max(&values).unwrap_err();
+
+        // Assert
+        assert!(error.to_string().contains("RATE_LIMIT_MAX_SECOND"));
     }
 }
 
@@ -422,6 +443,7 @@ fn non_unicode_api_overrides_never_fall_back_to_dotenv_or_default() {
         "SWITCHBOT_API_SECRET",
         "CACHE_EXPIRE_SECOND",
         "DELAY_SECOND",
+        "RATE_LIMIT_MAX_SECOND",
         "API_TIMEOUT_SECOND",
     ] {
         let environment = [(key, non_unicode_setting_value())];

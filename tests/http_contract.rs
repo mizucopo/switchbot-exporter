@@ -5,7 +5,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use axum::{
@@ -35,12 +35,14 @@ use tower::ServiceExt;
 #[derive(Clone)]
 struct MockResponse {
     status: StatusCode,
+    retry_after: Option<String>,
     body: String,
 }
 
 impl MockResponse {
     fn json(value: Value) -> Self {
         Self {
+            retry_after: None,
             status: StatusCode::OK,
             body: value.to_string(),
         }
@@ -107,7 +109,7 @@ impl MockApi {
     }
 
     fn client(&self, values: &Values) -> Switchbot {
-        Switchbot::with_base_url(Config::from_values(values).unwrap(), self.url.clone()).unwrap()
+        Switchbot::from_values(values, self.url.clone()).unwrap()
     }
 }
 
@@ -142,15 +144,22 @@ async fn mock_response(State(state): State<Arc<MockState>>, request: Request) ->
             }
         })
         .unwrap_or(MockResponse {
+            retry_after: None,
             status: StatusCode::NOT_FOUND,
             body: "unexpected mock request".to_owned(),
         });
-    (
+    let mut result = (
         response.status,
         [("content-type", "application/json")],
         response.body,
     )
-        .into_response()
+        .into_response();
+    if let Some(header) = response.retry_after {
+        result
+            .headers_mut()
+            .insert("retry-after", header.parse().unwrap());
+    }
+    result
 }
 
 fn configuration() -> Values {
@@ -188,6 +197,7 @@ fn device_status_errors(values: &Values) -> Vec<(&'static str, MockResponse)> {
         (
             "http-503",
             MockResponse {
+                retry_after: None,
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 body: private_details.clone(),
             },
@@ -203,6 +213,7 @@ fn device_status_errors(values: &Values) -> Vec<(&'static str, MockResponse)> {
         (
             "invalid-json",
             MockResponse {
+                retry_after: None,
                 status: StatusCode::OK,
                 body: format!("{{broken-json {private_details}"),
             },
@@ -217,6 +228,30 @@ fn device_status_errors(values: &Values) -> Vec<(&'static str, MockResponse)> {
             status_response(json!({"battery": 1, "humidity": private_details})),
         ),
     ]
+}
+
+fn assert_scrape_counts(body: &str, successful: usize, failed: usize) {
+    let counts: Vec<_> = body
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.starts_with("switchbot_device_"))
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            format!("switchbot_scrape_devices_target {}", successful + failed),
+            format!("switchbot_scrape_devices_successful {successful}"),
+            format!("switchbot_scrape_devices_failed {failed}"),
+        ]
+    );
+    assert_eq!(body.matches("# HELP switchbot_scrape_devices_").count(), 3);
+    assert_eq!(body.matches("# TYPE switchbot_scrape_devices_").count(), 3);
+}
+
+fn assert_no_device_samples(body: &str) {
+    assert_eq!(body.lines().count(), 23);
+    assert_eq!(body.matches("# HELP ").count(), 10);
+    assert_eq!(body.matches("# TYPE ").count(), 10);
+    assert!(!body.contains("device_id="));
 }
 
 fn assert_no_upstream_details(body: &str, values: &Values) {
@@ -262,6 +297,21 @@ impl Drop for ControlledClock {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+async fn fetch_list_after_delay(api: &MockApi, mut client: Switchbot, seconds: u64) -> Vec<Device> {
+    let requests = api.requests().len();
+    let next = tokio::spawn(async move { client.fetch_devices().await });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+    // 通信に必要な I/O を処理し、仮想時刻を進めず送信の有無を確かめる。
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!next.is_finished());
+    assert_eq!(api.requests().len(), requests);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    next.await.unwrap().unwrap()
 }
 
 /// 固定の timestamp に対して既存 API の HMAC-SHA256 署名が生成されること。
@@ -418,10 +468,11 @@ async fn metrics_fetches_every_supported_device_and_skips_unsupported_lists() {
         .chain((0..supported.len()).map(|index| format!("/v1.1/devices/supported-{index}/status")))
         .collect();
     assert_eq!(paths, expected);
+    assert_scrape_counts(&metrics, 12, 0);
     assert_eq!(
         metrics
             .lines()
-            .filter(|line| !line.starts_with('#'))
+            .filter(|line| line.starts_with("switchbot_device_"))
             .count(),
         12
     );
@@ -520,41 +571,350 @@ async fn disabled_cache_never_reuses_a_response() {
     }
 }
 
-/// 実リクエストの成功後だけ指定 delay が適用されること。
-/// Arrange: 5 秒 delay と cache を備えたローカル API が用意されること。
-/// Act: 仮想時刻を進めて初回取得と cache hit が実行されること。
-/// Assert: delay 前に初回が完了せず、cache hit は時刻進行なしで返されること。
+/// 成否にかかわらず次の実リクエストだけが指定間隔まで待機させられること。
+/// Arrange: 正常・HTTP エラー・API エラー・不正 JSON のいずれかと 5 秒の間隔が設定されること。
+/// Act: 初回結果と正常時の cache が取得され、2 秒後に別の URL が要求されること。
+/// Assert: cache は即座に返され、初回完了から 5 秒後にだけ次の API が呼ばれること。
 #[tokio::test(start_paused = true)]
-async fn request_delay_applies_after_success_but_not_to_cache_hits() {
+async fn request_delay_spaces_real_requests_after_success_and_failure() {
     // Arrange
     let _clock = ControlledClock::new();
     let mut values = configuration();
     values.insert("DELAY_SECOND".to_owned(), "5".to_owned());
+    let mut cases = device_status_errors(&values);
+    cases.retain(|(kind, _)| matches!(*kind, "http-503" | "api-190" | "invalid-json"));
+    cases.push(("success", status_response(json!({"battery": 88}))));
+    for (kind, first) in cases {
+        let api = MockApi::new(vec![
+            ("/v1.1/devices/meter/status".to_owned(), vec![first]),
+            ("/v1.1/devices".to_owned(), vec![meter_devices()]),
+        ])
+        .await;
+        let mut client = api.client(&values);
+
+        // Act
+        let result = client.fetch_device_status("meter").await;
+        assert_eq!(result.is_ok(), kind == "success", "{kind}");
+        if let Ok(first) = result {
+            assert_eq!(client.fetch_device_status("meter").await.unwrap(), first);
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let devices = fetch_list_after_delay(&api, client, 3).await;
+
+        // Assert
+        assert_eq!(devices[0].device_id, "meter", "{kind}");
+        assert_eq!(api.requests().len(), 2, "{kind}");
+    }
+}
+
+/// 通信 timeout になった時点から次の API までの間隔が確保されること。
+/// Arrange: 一覧が応答せず 2 秒の timeout と 5 秒の間隔が設定されること。
+/// Act: timeout 後に同じ一覧が再要求され、仮想時刻が進められること。
+/// Assert: 通信開始から 7 秒後に初めて再取得されること。
+#[tokio::test(start_paused = true)]
+async fn request_delay_starts_when_the_timed_out_request_ends() {
+    // Arrange
+    let _clock = ControlledClock::new();
+    let mut values = configuration();
+    values.insert("API_TIMEOUT_SECOND".to_owned(), "2".to_owned());
+    values.insert("DELAY_SECOND".to_owned(), "5".to_owned());
     let api = MockApi::new(vec![("/v1.1/devices".to_owned(), vec![meter_devices()])]).await;
+    api.state.stalled.store(true, Ordering::Relaxed);
     let mut client = api.client(&values);
-    let pending = tokio::spawn(async move {
-        let first = client.fetch_devices().await.unwrap();
-        (client, first)
+    let first = tokio::spawn(async move {
+        assert!(client.fetch_devices().await.is_err());
+        client
     });
     api.wait_for_requests(1).await;
-    // 応答の I/O を処理する。仮想時刻は進めない。
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
-    }
 
     // Act
-    let initially_pending = !pending.is_finished();
-    tokio::time::advance(Duration::from_secs(4)).await;
-    let before_delay = !pending.is_finished();
-    tokio::time::advance(Duration::from_secs(1)).await;
-    let (mut client, first) = pending.await.unwrap();
-    let cached = client.fetch_devices().await.unwrap();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let client = first.await.unwrap();
+    api.state.stalled.store(false, Ordering::Relaxed);
+    let devices = fetch_list_after_delay(&api, client, 5).await;
 
     // Assert
-    assert!(initially_pending);
-    assert!(before_delay);
-    assert_eq!(cached, first);
-    assert_eq!(api.requests().len(), 1);
+    assert_eq!(devices[0].device_id, "meter");
+    assert_eq!(api.requests().len(), 2);
+}
+
+/// 利用制限の方が短い場合も通常の最小間隔が適用されること。
+/// Arrange: 5 秒の間隔と 2 秒の Retry-After が用意されること。
+/// Act: 制限中と解除時に一覧が再要求されること。
+/// Assert: 制限中は即座に失敗し、解除後は残りの 3 秒だけ待機させられること。
+#[tokio::test(start_paused = true)]
+async fn a_short_rate_limit_preserves_the_normal_request_interval() {
+    // Arrange
+    let _clock = ControlledClock::new();
+    let mut values = configuration();
+    values.insert("DELAY_SECOND".to_owned(), "5".to_owned());
+    let limited = MockResponse {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        retry_after: Some("2".to_owned()),
+        body: String::new(),
+    };
+    let api = MockApi::new(vec![(
+        "/v1.1/devices".to_owned(),
+        vec![limited, meter_devices()],
+    )])
+    .await;
+    let mut client = api.client(&values);
+
+    // Act
+    assert!(client.fetch_devices().await.is_err());
+    let suppressed = client.fetch_devices().await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let recovered = fetch_list_after_delay(&api, client, 3).await;
+
+    // Assert
+    assert!(suppressed.is_err());
+    assert_eq!(recovered[0].device_id, "meter");
+    assert_eq!(api.requests().len(), 2);
+}
+
+/// API 制限中は後続端末を含む正常 cache だけが再利用されること。
+/// Arrange: 正常・429・未取得・cache 済みの順で四台の対象端末が用意されること。
+/// Act: 制限の発生時・制限中・解除時に同じ endpoint が scrape されること。
+/// Assert: 部分成功の集計と正常値が維持され、解除時に欠測した二台だけが取得されること。
+#[tokio::test(start_paused = true)]
+async fn rate_limited_scrapes_reuse_healthy_cache_and_recover_missing_devices() {
+    // Arrange
+    let _clock = ControlledClock::new();
+    let values = configuration();
+    let devices: Vec<_> = ["good", "limited", "skipped", "cached"]
+        .map(|id| json!({"deviceId": id, "deviceType": "Meter", "deviceName": id}))
+        .into();
+    let api = MockApi::new(vec![
+        (
+            "/v1.1/devices".to_owned(),
+            vec![devices_response(json!(devices))],
+        ),
+        (
+            "/v1.1/devices/good/status".to_owned(),
+            vec![status_response(json!({"battery": 88}))],
+        ),
+        (
+            "/v1.1/devices/limited/status".to_owned(),
+            vec![
+                MockResponse {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    retry_after: Some("12".to_owned()),
+                    body: "raw-upstream-detail".to_owned(),
+                },
+                status_response(json!({"battery": 77})),
+            ],
+        ),
+        (
+            "/v1.1/devices/skipped/status".to_owned(),
+            vec![status_response(json!({"battery": 66}))],
+        ),
+        (
+            "/v1.1/devices/cached/status".to_owned(),
+            vec![status_response(json!({"battery": 55}))],
+        ),
+    ])
+    .await;
+    let mut client = api.client(&values);
+    client.fetch_device_status("cached").await.unwrap();
+    let app = server::router(PathBuf::new(), Some(client));
+
+    // Act
+    for seconds in [0, 1, 10] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        let partial = app
+            .clone()
+            .oneshot(request(Method::GET, "/metrics"))
+            .await
+            .unwrap();
+
+        // Assert
+        assert_eq!(partial.status(), StatusCode::OK);
+        let body = response_text(partial).await;
+        assert_scrape_counts(&body, 2, 2);
+        assert!(body.contains(r#"device_name="good"} 88"#));
+        assert!(body.contains(r#"device_name="cached"} 55"#));
+        assert!(!body.contains("limited"));
+        assert!(!body.contains("skipped"));
+        assert_no_upstream_details(&body, &values);
+        assert_eq!(api.requests().len(), 4);
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let recovered = app.oneshot(request(Method::GET, "/metrics")).await.unwrap();
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let body = response_text(recovered).await;
+    assert_scrape_counts(&body, 4, 0);
+    assert!(body.contains(r#"device_name="limited"} 77"#));
+    assert!(body.contains(r#"device_name="skipped"} 66"#));
+    let paths: Vec<_> = api
+        .requests()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/v1.1/devices/cached/status",
+            "/v1.1/devices",
+            "/v1.1/devices/good/status",
+            "/v1.1/devices/limited/status",
+            "/v1.1/devices/limited/status",
+            "/v1.1/devices/skipped/status",
+        ]
+    );
+}
+
+/// 一覧取得時の利用制限が cache 無効時も全 API に適用されること。
+/// Arrange: 各種 Retry-After と 90 秒の上限を持つ API が用意されること。
+/// Act: 制限終了直前に別の URL が要求され、終了時に一覧が再取得されること。
+/// Assert: 正の秒数・既定時間・上限のいずれかが適用され、制限中の通信が抑止されること。
+#[tokio::test(start_paused = true)]
+async fn retry_after_respects_seconds_fallback_and_configured_cap_without_cache() {
+    // Arrange
+    let _clock = ControlledClock::new();
+    let mut values = configuration();
+    values.insert("CACHE_EXPIRE_SECOND".to_owned(), "0".to_owned());
+    values.insert("RATE_LIMIT_MAX_SECOND".to_owned(), "90".to_owned());
+    for (header, seconds) in [
+        (Some("7"), 7),
+        (None, 60),
+        (Some("raw-upstream-detail"), 60),
+        (Some("0"), 60),
+        (Some("-5"), 60),
+        (Some("1.5"), 60),
+        (Some("Sun, 06 Nov 1994 08:49:37 GMT"), 60),
+        (Some("120"), 90),
+        (Some("99999999999999999999999999999"), 90),
+    ] {
+        let limited = MockResponse {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            retry_after: header.map(str::to_owned),
+            body: "raw-upstream-detail".to_owned(),
+        };
+        let api = MockApi::new(vec![(
+            "/v1.1/devices".to_owned(),
+            vec![limited, meter_devices()],
+        )])
+        .await;
+        let mut client = api.client(&values);
+
+        // Act
+        let first = client.fetch_devices().await.unwrap_err();
+        tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+        let suppressed = client.fetch_device_status("meter").await.unwrap_err();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let recovered = client.fetch_devices().await.unwrap();
+
+        // Assert
+        assert!(first.to_string().contains("429"));
+        assert_no_upstream_details(&format!("{first:?} {suppressed:?}"), &values);
+        assert_eq!(api.requests().len(), 2, "{header:?}");
+        assert_eq!(recovered[0].device_id, "meter");
+    }
+}
+
+/// HTTP 日付と API の明示的な利用制限が判別されること。
+/// Arrange: 将来の Retry-After を示す HTTP または API の制限応答が用意されること。
+/// Act: 既定の 60 秒を過ぎた時点と指定時刻を過ぎた時点で再 scrape されること。
+/// Assert: 制限中は全端末失敗の固定応答が維持され、解除後に新しい値が公開されること。
+#[tokio::test(start_paused = true)]
+async fn explicit_limit_responses_honor_http_dates_across_scrapes() {
+    // Arrange
+    let _clock = ControlledClock::new();
+    for (status, body) in [
+        (StatusCode::TOO_MANY_REQUESTS, json!({})),
+        (StatusCode::SERVICE_UNAVAILABLE, json!({})),
+        (StatusCode::OK, json!({"statusCode": 429})),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"statusCode": 190, "message": "Too Many Requests"}),
+        ),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"statusCode": 190, "message": "Rate limit exceeded"}),
+        ),
+        (
+            StatusCode::OK,
+            json!({"statusCode": 190, "message": "Too Many Requests"}),
+        ),
+        (
+            StatusCode::OK,
+            json!({"statusCode": 190, "message": "Requests reached the daily limit"}),
+        ),
+    ] {
+        let limited = MockResponse {
+            status,
+            retry_after: Some(httpdate::fmt_http_date(
+                SystemTime::now() + Duration::from_secs(120),
+            )),
+            body: body.to_string(),
+        };
+        let api = MockApi::new(vec![
+            ("/v1.1/devices".to_owned(), vec![meter_devices()]),
+            (
+                "/v1.1/devices/meter/status".to_owned(),
+                vec![limited, status_response(json!({"battery": 77}))],
+            ),
+        ])
+        .await;
+        let app = server::router(PathBuf::new(), Some(api.client(&configuration())));
+
+        // Act
+        for seconds in [0, 90] {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            let response = app
+                .clone()
+                .oneshot(request(Method::GET, "/metrics"))
+                .await
+                .unwrap();
+
+            // Assert
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(response_text(response).await, "Internal Server Error");
+            assert_eq!(api.requests().len(), 2);
+        }
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let recovered = app.oneshot(request(Method::GET, "/metrics")).await.unwrap();
+        assert_eq!(recovered.status(), StatusCode::OK);
+        assert_scrape_counts(&response_text(recovered).await, 1, 0);
+        assert_eq!(api.requests().len(), 3);
+    }
+}
+
+/// Retry-After のない HTTP エラーでも本文の利用制限が適用されること。
+/// Arrange: API の利用制限を示す 503 と通常の 503 が用意されること。
+/// Act: 失敗直後に別の端末の status が要求されること。
+/// Assert: 元の HTTP status だけが診断に残り、制限を明示した場合だけ通信が抑止されること。
+#[tokio::test(start_paused = true)]
+async fn http_error_bodies_distinguish_rate_limits_from_device_failures() {
+    // Arrange
+    let _clock = ControlledClock::new();
+    let values = configuration();
+    for code in [429, 190] {
+        let failure = MockResponse {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            retry_after: None,
+            body: json!({"statusCode": code, "message": "raw-upstream-detail"}).to_string(),
+        };
+        let api = MockApi::new(vec![
+            ("/v1.1/devices/first/status".to_owned(), vec![failure]),
+            (
+                "/v1.1/devices/next/status".to_owned(),
+                vec![status_response(json!({"battery": 75}))],
+            ),
+        ])
+        .await;
+        let mut client = api.client(&values);
+
+        // Act
+        let error = client.fetch_device_status("first").await.unwrap_err();
+        let next = client.fetch_device_status("next").await;
+
+        // Assert
+        assert!(error.to_string().contains("503"));
+        assert_no_upstream_details(&format!("{error:?}"), &values);
+        assert_eq!(next.is_err(), code == 429);
+        assert_eq!(api.requests().len(), if code == 429 { 1 } else { 2 });
+    }
 }
 
 /// 同時 scrape で client と cache が共有されること。
@@ -588,6 +948,7 @@ async fn concurrent_scrapes_share_the_client_and_cache() {
     }
 
     // Assert
+    assert_scrape_counts(&bodies[0], 1, 0);
     assert_eq!(bodies[0], bodies[1]);
     assert_eq!(bodies[1], bodies[2]);
     assert!(
@@ -605,11 +966,13 @@ async fn unsuccessful_responses_are_not_cached() {
     // Arrange
     let errors = [
         MockResponse {
+            retry_after: None,
             status: StatusCode::SERVICE_UNAVAILABLE,
             body: "upstream failure".to_owned(),
         },
         MockResponse::json(json!({"statusCode": 190, "body": {"battery": 1}})),
         MockResponse {
+            retry_after: None,
             status: StatusCode::OK,
             body: "{broken-json".to_owned(),
         },
@@ -675,7 +1038,10 @@ async fn device_failures_publish_only_healthy_metrics_in_every_list_position() {
             let case = format!("{kind}, failed position {failed_index}");
             assert_eq!(status, StatusCode::OK, "{case}");
             assert_eq!(content_type, "text/plain; charset=utf-8", "{case}");
-            let samples: Vec<_> = body.lines().filter(|line| !line.starts_with('#')).collect();
+            let samples: Vec<_> = body
+                .lines()
+                .filter(|line| line.starts_with("switchbot_device_"))
+                .collect();
             let expected: Vec<_> = ids
                 .iter()
                 .enumerate()
@@ -688,6 +1054,7 @@ async fn device_failures_publish_only_healthy_metrics_in_every_list_position() {
                 })
                 .collect();
             assert_eq!(samples, expected, "{case}");
+            assert_scrape_counts(&body, 2, 1);
             assert!(!body.contains(&format!("device_id=\"{failed_id}\"")));
             assert_no_upstream_details(&body, &values);
             let paths: Vec<_> = api
@@ -764,6 +1131,7 @@ async fn authentication_failures_reject_the_whole_scrape_after_any_partial_succe
                     format!("/v1.1/devices/{id}/status"),
                     vec![if index == failed_index {
                         MockResponse {
+                            retry_after: None,
                             status: auth_status,
                             body: format!(
                                 "raw-upstream-detail: {} {}",
@@ -819,6 +1187,7 @@ async fn device_list_request_errors_fail_the_scrape_without_fetching_status() {
     let mut errors = vec![
         MockResponse::json(json!({"statusCode": 190, "message": private_details})),
         MockResponse {
+            retry_after: None,
             status: StatusCode::OK,
             body: format!("{{broken-json {private_details}"),
         },
@@ -830,6 +1199,7 @@ async fn device_list_request_errors_fail_the_scrape_without_fetching_status() {
             StatusCode::FORBIDDEN,
         ]
         .map(|status| MockResponse {
+            retry_after: None,
             status,
             body: private_details.clone(),
         }),
@@ -851,12 +1221,12 @@ async fn device_list_request_errors_fail_the_scrape_without_fetching_status() {
     }
 }
 
-/// 対象端末がない場合にはメトリクス定義だけが正常に公開されること。
+/// 対象端末がない場合には全ての集計値がゼロで公開されること。
 /// Arrange: 空一覧または対象外・種類欠落・赤外線だけの一覧が用意されること。
 /// Act: metrics endpoint が呼び出されること。
-/// Assert: status API を呼ばず七種類の HELP と TYPE だけを持つ HTTP 200 が返されること。
+/// Assert: status API を呼ばず端末サンプルなしの HTTP 200 が返されること。
 #[tokio::test]
-async fn no_supported_devices_return_200_with_only_metric_definitions() {
+async fn no_supported_devices_return_200_with_zero_counts() {
     // Arrange
     for devices in [
         json!([]),
@@ -879,20 +1249,8 @@ async fn no_supported_devices_return_200_with_only_metric_definitions() {
 
         // Assert
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body.lines().count(), 14);
-        assert_eq!(
-            body.lines()
-                .filter(|line| line.starts_with("# HELP "))
-                .count(),
-            7
-        );
-        assert_eq!(
-            body.lines()
-                .filter(|line| line.starts_with("# TYPE "))
-                .count(),
-            7
-        );
-        assert!(!body.contains("device_id="));
+        assert_no_device_samples(&body);
+        assert_scrape_counts(&body, 0, 0);
         assert_eq!(api.requests().len(), 1);
     }
 }
@@ -900,7 +1258,7 @@ async fn no_supported_devices_return_200_with_only_metric_definitions() {
 /// 取得に成功した空の status は全端末失敗として扱われないこと。
 /// Arrange: 一台が失敗し別の一台が有効な空オブジェクトを返す API が用意されること。
 /// Act: metrics endpoint が呼び出されること。
-/// Assert: サンプルがなくてもメトリクス定義だけを持つ HTTP 200 が返されること。
+/// Assert: 端末サンプルがなくても成功と失敗が一件ずつ集計された HTTP 200 が返されること。
 #[tokio::test]
 async fn a_valid_status_without_metric_fields_counts_as_a_successful_device() {
     // Arrange
@@ -915,6 +1273,7 @@ async fn a_valid_status_without_metric_fields_counts_as_a_successful_device() {
         (
             "/v1.1/devices/broken/status".to_owned(),
             vec![MockResponse {
+                retry_after: None,
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 body: "upstream failure".to_owned(),
             }],
@@ -934,20 +1293,8 @@ async fn a_valid_status_without_metric_fields_counts_as_a_successful_device() {
 
     // Assert
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body.lines().count(), 14);
-    assert_eq!(
-        body.lines()
-            .filter(|line| line.starts_with("# HELP "))
-            .count(),
-        7
-    );
-    assert_eq!(
-        body.lines()
-            .filter(|line| line.starts_with("# TYPE "))
-            .count(),
-        7
-    );
-    assert!(!body.contains("device_id="));
+    assert_no_device_samples(&body);
+    assert_scrape_counts(&body, 1, 1);
     assert_eq!(api.requests().len(), 3);
 }
 
@@ -1001,8 +1348,10 @@ async fn failed_device_statuses_are_retried_without_discarding_healthy_cache() {
         // Assert
         assert_eq!(initial_status, StatusCode::OK, "{kind}");
         assert!(initial_body.contains("device_id=\"good\",device_name=\"正常\"} 88"));
+        assert_scrape_counts(&initial_body, 1, 1);
         assert!(!initial_body.contains("device_id=\"broken\""));
         assert_eq!(recovered_status, StatusCode::OK, "{kind}");
+        assert_scrape_counts(&recovered_body, 2, 0);
         assert!(recovered_body.contains("device_id=\"good\",device_name=\"正常\"} 88"));
         assert!(recovered_body.contains("device_id=\"broken\",device_name=\"回復\"} 77"));
         assert_no_upstream_details(&initial_body, &values);
@@ -1152,7 +1501,7 @@ async fn request_timeout_diagnostics_do_not_disclose_device_identifiers() {
 /// 不正な一覧形式が成功や cache として扱われず次回に再取得されること。
 /// Arrange: 不正な文字列・配列・必須項目と次回の正常な空一覧が用意されること。
 /// Act: metrics endpoint が二回呼び出されること。
-/// Assert: 初回は HTTP 500、次回は一覧が再取得されメトリクス定義が返されること。
+/// Assert: 初回は HTTP 500、次回は一覧が再取得され集計値ゼロが返されること。
 #[tokio::test]
 async fn malformed_device_lists_fail_the_scrape_and_are_retried() {
     // Arrange
@@ -1183,7 +1532,9 @@ async fn malformed_device_lists_fail_the_scrape_and_are_retried() {
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(response_text(response).await, "Internal Server Error");
         assert_eq!(recovered.status(), StatusCode::OK);
-        assert_eq!(response_text(recovered).await.lines().count(), 14);
+        let body = response_text(recovered).await;
+        assert_no_device_samples(&body);
+        assert_scrape_counts(&body, 0, 0);
         assert_eq!(api.requests().len(), 2);
     }
 }
@@ -1325,11 +1676,15 @@ async fn a_timed_out_device_does_not_prevent_later_device_metrics() {
     // Assert
     assert!(before_timeout);
     assert_eq!(status, StatusCode::OK);
-    let samples: Vec<_> = body.lines().filter(|line| !line.starts_with('#')).collect();
+    let samples: Vec<_> = body
+        .lines()
+        .filter(|line| line.starts_with("switchbot_device_"))
+        .collect();
     assert_eq!(
         samples,
         ["switchbot_device_battery{device_id=\"good\",device_name=\"正常\"} 88",]
     );
+    assert_scrape_counts(&body, 1, 1);
     assert!(!body.contains("device_id=\"stalled\""));
     assert_no_upstream_details(&body, &values);
     let paths: Vec<_> = api
@@ -1364,6 +1719,7 @@ async fn expired_cache_does_not_mask_an_upstream_failure() {
             vec![
                 status_response(json!({"battery": 88})),
                 MockResponse {
+                    retry_after: None,
                     status: StatusCode::SERVICE_UNAVAILABLE,
                     body: "unavailable".to_owned(),
                 },
@@ -1466,9 +1822,10 @@ async fn expired_device_failures_omit_stale_samples_and_retry_without_refetching
         assert!(initial_body.contains("device_id=\"good\",device_name=\"正常\"} 88"));
         assert!(initial_body.contains("device_id=\"broken\",device_name=\"回復\"} 66"));
         assert_eq!(partial_status, StatusCode::OK, "{kind}");
+        assert_scrape_counts(&partial_body, 1, 1);
         let partial_samples: Vec<_> = partial_body
             .lines()
-            .filter(|line| !line.starts_with('#'))
+            .filter(|line| line.starts_with("switchbot_device_"))
             .collect();
         assert_eq!(
             partial_samples,
@@ -1476,9 +1833,10 @@ async fn expired_device_failures_omit_stale_samples_and_retry_without_refetching
             "{kind}"
         );
         assert_eq!(recovered_status, StatusCode::OK, "{kind}");
+        assert_scrape_counts(&recovered_body, 2, 0);
         let recovered_samples: Vec<_> = recovered_body
             .lines()
-            .filter(|line| !line.starts_with('#'))
+            .filter(|line| line.starts_with("switchbot_device_"))
             .collect();
         assert_eq!(
             recovered_samples,

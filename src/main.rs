@@ -1,10 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use switchbot_exporter::{
-    config::{self, Config},
-    server,
-    switchbot::Switchbot,
-};
+use switchbot_exporter::{config, server, switchbot::Switchbot};
 
 #[derive(Parser)]
 #[command(version, about, arg_required_else_help = true)]
@@ -38,7 +34,7 @@ async fn main() -> Result<()> {
             .await?;
         return Ok(());
     }
-    let mut client = Switchbot::new(Config::load(&directory)?)?;
+    let mut client = Switchbot::load(&directory)?;
     match cli.command {
         Command::Devices => println!("{}", serde_json::to_string(&client.fetch_devices().await?)?),
         Command::DeviceStatus { device_id } => {

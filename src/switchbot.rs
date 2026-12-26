@@ -1,15 +1,26 @@
-use std::{collections::HashMap, fmt, fs, time::SystemTime};
+use std::{
+    collections::HashMap,
+    fmt, fs,
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
-use reqwest::{Certificate, Client, StatusCode, Url, header::HeaderValue};
+use reqwest::{
+    Certificate, Client, StatusCode, Url,
+    header::{HeaderValue, RETRY_AFTER},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
 use tokio::time::Instant;
 
-use crate::{config::Config, metrics::Metrics};
+use crate::{
+    config::{self, Config, Values},
+    metrics::Metrics,
+};
 
 pub const BASE_URL: &str = "https://api.switch-bot.com";
 pub const DEVICE_TYPES: [&str; 12] = [
@@ -61,14 +72,63 @@ impl fmt::Display for ApiHttpError {
 
 impl std::error::Error for ApiHttpError {}
 
+fn retry_after(header: Option<&HeaderValue>, maximum: Duration) -> Duration {
+    let delay = header
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| {
+            if value.bytes().all(|byte| byte.is_ascii_digit()) {
+                // u64 に収まらない秒数も上限で切り詰める。
+                return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+            }
+            httpdate::parse_http_date(value)
+                .ok()?
+                .duration_since(SystemTime::now())
+                .ok()
+        })
+        .filter(|delay| !delay.is_zero())
+        .unwrap_or(Duration::from_secs(60));
+    delay.min(maximum)
+}
+
+fn is_rate_limited(value: &Value) -> bool {
+    // 190 は一般の端末エラーでも使われるため、番号だけでは制限と判定しない。
+    value["statusCode"] == 429
+        || value["message"].as_str().is_some_and(|message| {
+            [
+                "Too Many Requests",
+                "Requests reached the daily limit",
+                "Rate limit exceeded",
+            ]
+            .iter()
+            .any(|reason| message.trim().eq_ignore_ascii_case(reason))
+        })
+}
+
 pub struct Switchbot {
     config: Config,
     http: Client,
     base_url: Url,
     cache: HashMap<String, CacheEntry>,
+    last_request: Option<Instant>,
+    rate_limit: Duration,
+    rate_limit_max: Duration,
 }
 
 impl Switchbot {
+    /// CLI と HTTP サーバーで、環境変数と .env を一度だけ読み込む。
+    pub fn load(directory: &Path) -> Result<Self> {
+        Self::from_values(&config::load_api_values(directory)?, Url::parse(BASE_URL)?)
+    }
+
+    pub fn from_values(values: &Values, base_url: Url) -> Result<Self> {
+        let maximum = config::rate_limit_max(values)?;
+        let mut client = Self::with_base_url(Config::from_values(values)?, base_url)?;
+        client.rate_limit_max = maximum;
+        Ok(client)
+    }
+
     pub fn new(config: Config) -> Result<Self> {
         Self::with_base_url(config, Url::parse(BASE_URL)?)
     }
@@ -96,6 +156,9 @@ impl Switchbot {
             http,
             base_url,
             cache: HashMap::new(),
+            last_request: None,
+            rate_limit: Duration::ZERO,
+            rate_limit_max: config::DEFAULT_RATE_LIMIT_MAX,
         })
     }
 
@@ -167,6 +230,7 @@ impl Switchbot {
                 bail!("All target device statuses failed");
             }
         }
+        metrics.set_scrape_counts(successful_devices, failed_devices);
         Ok(metrics)
     }
 
@@ -179,6 +243,37 @@ impl Switchbot {
                 return Ok(entry.value.clone());
             }
         }
+        // 制限中は scrape を止めずに欠測とし、後続の cache hit も利用する。
+        if let Some(last) = self.last_request {
+            let elapsed = last.elapsed();
+            if elapsed < self.rate_limit {
+                bail!("SwitchBot API rate limit is active");
+            }
+            if elapsed < self.config.delay {
+                tokio::time::sleep(self.config.delay - elapsed).await;
+            }
+        }
+
+        self.rate_limit = Duration::ZERO;
+        // 取得中に scrape がキャンセルされても、送信開始からの間隔は確保する。
+        self.last_request = Some(Instant::now());
+        let result = self.request(url.clone()).await;
+        let fetched_at = Instant::now();
+        self.last_request = Some(fetched_at);
+        let value = result?;
+        if self.config.cache_enabled {
+            self.cache.insert(
+                url.to_string(),
+                CacheEntry {
+                    value: value.clone(),
+                    fetched_at,
+                },
+            );
+        }
+        Ok(value)
+    }
+
+    async fn request(&mut self, url: Url) -> Result<Value> {
         let timestamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_millis()
@@ -189,7 +284,7 @@ impl Switchbot {
         authorization.set_sensitive(true);
         let response = self
             .http
-            .get(url.clone())
+            .get(url)
             .header("Authorization", authorization)
             .header("sign", sign)
             .header("t", timestamp)
@@ -198,33 +293,38 @@ impl Switchbot {
             .await
             .map_err(|_| anyhow::anyhow!("SwitchBot API request failed"))?;
         let status = response.status();
+        let retry_header = response.headers().get(RETRY_AFTER).cloned();
         if status.is_client_error() || status.is_server_error() {
+            // 認証エラーとヘッダーだけで確定する制限は本文を待たない。
+            // その他の HTTP エラーも JSON が制限を明示する場合がある。
+            let limited = match status {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => false,
+                StatusCode::TOO_MANY_REQUESTS => true,
+                StatusCode::SERVICE_UNAVAILABLE if retry_header.is_some() => true,
+                _ => response
+                    .json::<Value>()
+                    .await
+                    .is_ok_and(|value| is_rate_limited(&value)),
+            };
+            if limited {
+                self.rate_limit = retry_after(retry_header.as_ref(), self.rate_limit_max);
+            }
             return Err(ApiHttpError(status).into());
         }
         let body = response
             .bytes()
             .await
             .map_err(|_| anyhow::anyhow!("Could not read SwitchBot response"))?;
-        // キャッシュhitには待機せず、成功した実リクエストの後に待機する。
-        let fetched_at = Instant::now();
-        if !self.config.delay.is_zero() {
-            tokio::time::sleep(self.config.delay).await;
-        }
         let value: Value =
             serde_json::from_slice(&body).context("Invalid SwitchBot JSON response")?;
+        if is_rate_limited(&value) {
+            self.rate_limit = retry_after(retry_header.as_ref(), self.rate_limit_max);
+            bail!("SwitchBot API rate limit reached");
+        }
         if let Some(code) = value.get("statusCode")
             && code.as_i64() != Some(100)
         {
             bail!("SwitchBot API returned an unsuccessful statusCode");
-        }
-        if self.config.cache_enabled {
-            self.cache.insert(
-                url.to_string(),
-                CacheEntry {
-                    value: value.clone(),
-                    fetched_at,
-                },
-            );
         }
         Ok(value)
     }

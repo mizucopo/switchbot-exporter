@@ -42,8 +42,17 @@ curl -i http://localhost:9171/metrics
 ```
 
 - HTTP 200 で `switchbot_device_battery{...} 95` のように `switchbot_device_` から始まるサンプル行があれば、メトリクスを取得できています。
-- 取得対象の端末がない場合など、返せる測定値がなければ HTTP 200 で `# HELP` と `# TYPE` の行だけが返ります。
+- 一部の端末が欠測しても HTTP 200 です。PromQL の `switchbot_scrape_devices_failed > 0` で部分欠測を検出できます。
+- 取得対象の端末がない場合は HTTP 200 で対象数・成功数・失敗数がすべて 0 になります。対象外の機種は集計に含めません。
 - 設定不備や API 認証エラーなどで取得全体に失敗すると HTTP 500 が返ります。原因の切り分けは [失敗時の応答と cache の扱い](docs/exporter.md#失敗時の応答)を参照してください。
+
+たとえば、対象の 3 台のうち 1 台が欠測すると、正常端末の測定値に加えて次の 3 行が返ります。
+
+```text
+switchbot_scrape_devices_target 3
+switchbot_scrape_devices_successful 2
+switchbot_scrape_devices_failed 1
+```
 
 ### 設定項目
 
@@ -57,16 +66,19 @@ Docker では `--env-file` を使うか、`/app/.env` にファイルを mount �
 | `SWITCHBOT_API_SECRET` | ◯ | — | SwitchBot API secret |
 | `SERVER_PORT` | | `9171` | `0.0.0.0` で listen する port。Docker でも適用 |
 | `CACHE_EXPIRE_SECOND` | | `600` | URL ごとのメモリキャッシュの有効期間（秒）。正の整数で有効、0 以下で無効 |
-| `DELAY_SECOND` | | `1` | 成功した API GET の後の待機秒数。小数・0 を指定可能 |
+| `DELAY_SECOND` | | `1` | API GET の成功・失敗から次の送信までの最小間隔（秒）。小数・0 を指定可能 |
+| `RATE_LIMIT_MAX_SECOND` | | `3600` | API 利用制限時に新規取得を止める秒数の上限。1〜4294967295 の整数 |
 | `API_TIMEOUT_SECOND` | | `30` | API GET の送信から本文受信までの timeout 秒数。正の有限値 |
 | `REQUESTS_CA_BUNDLE` | | 未設定 | HTTPS 検証に使う PEM CA bundle ファイル。指定時はこの bundle のみを信頼 |
 | `CURL_CA_BUNDLE` | | 未設定 | `REQUESTS_CA_BUNDLE` が未設定または空のときの CA bundle |
 
 proxy は `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`（小文字表記も可）をプロセス環境から読み込みます。Docker の `--env-file` や shell の `export` で渡してください。独自 CA を使う場合は PEM bundle ファイルを container 内へ mount し、そのパスを指定します。CA directory は指定できません。
 
-認証情報は最初の取得時に読み込みます。端末ごとの取得・変換に失敗しても残りの端末を取得し、正常端末のメトリクスを HTTP 200 で返します。失敗端末の値は欠測となり、0 や期限切れの過去値では補完しません。欠測端末数は標準エラーへ記録します。
+認証情報は最初の取得時に読み込みます。端末ごとの取得・変換に一部失敗しても、正常端末のメトリクスを HTTP 200 で返します。失敗端末の値は欠測となり、0 や期限切れの過去値では補完しません。欠測端末数は標準エラーへ記録します。
 認証なしでも exporter の起動・help・version 確認はできます。
 キャッシュはプロセス内のメモリで共有され、再起動すると空になります。同時に複数の scrape があった場合、API へのアクセスは直列化されます。キャッシュの有効期間内は待機も API 呼び出しも行いません。
+
+HTTP 429 などの[利用制限](docs/exporter.md#api-の取得間隔と利用制限)を受けると、`Retry-After` の指定時間（未指定・不正値などは 60 秒）を上限の範囲で適用します。その間は新規取得を止め、取得済みの正常値と有効なキャッシュで応答します。制限が解けると次の scrape で取得を再開します。
 
 ### 旧キャッシュ設定からの移行
 

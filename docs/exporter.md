@@ -12,13 +12,24 @@ SwitchBot API v1.1 の GET endpoint を使う。認証には HMAC-SHA256 / Base6
 
 `devices` はすべての physical `deviceList` を JSON で返す。メトリクス取得時は `Bot`、`Ceiling Light`、`Color Bulb`、`Contact Sensor`、`Curtain`、`Hub Mini`、`Indoor Cam`、`Meter`、`MeterPro(CO2)`、`Motion Sensor`、`Plug Mini (JP)`、`Remote` を対象にする。infrared remote list は対象外とする。`deviceType` の欠落は `-` として一覧に残し、メトリクス取得対象から除く。
 
-成功した API GET の後に `DELAY_SECOND` だけ待機する。URL ごとに成功 response をメモリへ保存し、TTL 内の cache hit では API 呼び出しも待機も行わない。期限切れデータへの fallback は行わない。各 API request の timeout と取得順序は端末別の失敗時も同じとする。
+## API の取得間隔と利用制限
+
+URL ごとの有効な cache を最初に確認する。hit した場合は利用制限中でも通信せず即座に返す。実際に GET を送るときだけ、前回の完了から `DELAY_SECOND` に満たない分を待つ。成功、通信失敗、timeout、HTTP・JSON・API エラーに共通で、最後の取得後に追加の待機はない。各 request の timeout と端末の取得順序は維持する。
+
+次の応答を受けると、一覧・端末 status に共通の利用制限を設定する。
+
+- [HTTP 429](https://github.com/OpenWonderLabs/SwitchBotAPI#standard-http-error-codes) または `Retry-After` 付きの HTTP 503。
+- JSON の `statusCode` が 429、または `message` が `Too Many Requests`、`Requests reached the daily limit`、`Rate limit exceeded` のいずれか（前後の空白と英字の大小は無視）。[利用制限の報告例](https://github.com/OpenWonderLabs/SwitchBotAPI/issues/395)にある 190 は通常の端末エラーにも使われるため、190 だけでは判定しない。
+
+`Retry-After` は正の整数秒または未来の HTTP 日付を受け付ける。日付は受信時のシステム時刻との差に変換し、以後は単調時計で経過時間を測る。ヘッダーなし・不正値・0・過去の日付は 60 秒とする。いずれも `RATE_LIMIT_MAX_SECOND`（既定 3600 秒）を上限とし、整数の範囲を超える桁数の秒数も上限に切り詰める。
+
+制限は cache の有効・無効にかかわらず同じ client の scrape 間で共有し、プロセス終了時に破棄する。制限中は解除を待たず、cache のない対象端末を欠測とする。一覧の cache がなければ全体失敗となる。自動再試行は行わず、解除後は通常の取得間隔を満たしてから新規取得を再開する。
 
 ## HTTP とメトリクス
 
 `/metrics` は `text/plain; charset=utf-8` を返し、GET / HEAD / OPTIONS に対応する。未知の path は 404、未対応 method は 405 とする。
 
-数値の単位・scale は API の値をそのまま使い、欠落 metric は省略する。sample がなくても全 family の HELP / TYPE を出力する。label は `device_id` / `device_name`、すべて gauge とする。
+数値の単位・scale は API の値をそのまま使い、欠落 metric は省略する。端末 sample がなくても全 family の HELP / TYPE を出力する。端末別の label は `device_id` / `device_name`、すべて gauge とする。
 
 | API field | Prometheus metric | HELP |
 | --- | --- | --- |
@@ -32,23 +43,35 @@ SwitchBot API v1.1 の GET endpoint を使う。認証には HMAC-SHA256 / Base6
 
 family は表の順序、sample はデバイス一覧の順序で出力する。重複 ID は最初の出現順序を保ち、値と名前は最後の定義を使う。label 内の引用符・バックスラッシュ・改行は Prometheus escape に変換する。HTTP 本文に末尾改行を付けず、`metrics` CLI には改行を付ける。浮動小数点数は Rust JSON serializer の文字列表記を使用する。
 
+### scrape ごとの端末数
+
+HTTP 200 と `metrics` CLI の正常終了時は、端末別の出力に続けてラベルなしの gauge を 3 種類出力する。毎回の対象一覧を基に集計し、前回までの結果は加算しない。
+
+| Prometheus metric | 意味 |
+| --- | --- |
+| `switchbot_scrape_devices_target` | 対象機種の一覧項目数。成功数と失敗数の合計。対象外機種・赤外線は除く |
+| `switchbot_scrape_devices_successful` | 有効な status が得られた件数。cache hit と、対象の測定項目がない正常な status も含む |
+| `switchbot_scrape_devices_failed` | 取得・変換に失敗した件数。利用制限で取得を見送った対象も含む |
+
+PromQL の `switchbot_scrape_devices_failed > 0` で部分欠測を、`switchbot_scrape_devices_target == 0` で対象ゼロを確認できる。HTTP 500 では集計値も返らないため、scrape 全体の失敗は Prometheus の `up` で確認する。
+
 ## 失敗時の応答
 
 端末の status 取得または変換の失敗は、その端末全体の欠測として扱い、残りの対象端末を取得する。HTTP エラー（401/403を除く）、API の `statusCode` が存在して100以外、不正 JSON、`body` の欠落・null・object 以外、対象 metric の不正値が該当する。端末の全 metric を検証してから追加するため、一つでも不正値があれば、その端末の途中までの値や名前も反映しない。
 
 | 状況 | HTTP | 公開内容 |
 | --- | --- | --- |
-| 一部端末だけ失敗 | 200 | 正常端末の sample と全 family の HELP / TYPE |
+| 一部端末だけ失敗 | 200 | 正常端末の sample と端末数の集計 |
 | 全対象端末が失敗 | 500 | 固定本文 `Internal Server Error` |
 | 一覧の取得・形式検証に失敗 | 500 | 同じ固定本文。status 取得は行わない |
 | 設定・client 初期化異常、いずれかの API の HTTP 401/403 | 500 | 同じ固定本文。部分結果も公開しない |
-| 対象端末ゼロ（空一覧・対象外機種だけ） | 200 | 全 family の HELP / TYPE のみ |
+| 対象端末ゼロ（空一覧・対象外機種だけ） | 200 | 対象数・成功数・失敗数がすべて 0。端末別の sample はなし |
 
 正常な status object に対象 metric がない場合も正常取得として扱い、その端末の sample を省略する。`metrics` CLI も同じ取得方針を使い、部分成功・対象端末ゼロは終了コード0、全体失敗は非0とする。
 
-失敗端末は0や期限切れの過去値で補完しない。TTL 内の正常 cache は引き続き利用する。HTTP・API・JSON エラーは保存せず、メトリクス取得で発見した status の形式・値の異常と一覧の形式異常も cache から除外し、次の scrape で再取得する。正常端末の cache は保持する。
+失敗端末は0や期限切れの過去値で補完しない。TTL 内の正常 cache は引き続き利用する。HTTP・API・JSON エラーは保存せず、メトリクス取得で発見した status の形式・値の異常と一覧の形式異常も cache から除外し、利用制限がなければ次の scrape で再取得する。正常端末の cache は保持する。
 
-欠測が生じた scrape は標準エラーへ欠測端末数だけを記録する。token・secret・upstream の生本文はこの通知や HTTP 応答へ含めない。端末名は欠測通知や HTTP 500 のエラー応答へ含めない。HTTP 200 では正常端末の `device_name` ラベルを公開する。部分成功は Prometheus の scrape 自体は成功するため、欠測は sample の不在と exporter のログで確認する。
+欠測が生じた scrape は標準エラーへ欠測端末数だけを記録する。token・secret・upstream の生本文はこの通知や HTTP 応答へ含めない。端末名は欠測通知や HTTP 500 のエラー応答へ含めない。HTTP 200 では正常端末の `device_name` ラベルを公開する。
 
 API の失敗診断は CLI・HTTP server ともに、失敗の種類や HTTP status code など入力値を含まない情報に限定する。不正な一覧の値、要求 URL の端末 ID、HTTP の理由句は記録しない。成功時の `devices` / `device-status` の JSON 標準出力と、正常端末のメトリクス label は引き続き端末情報を含む。
 
