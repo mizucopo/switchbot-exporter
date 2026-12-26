@@ -10,6 +10,8 @@ use anyhow::{Context, Result, bail};
 
 pub type Values = HashMap<String, String>;
 
+pub(crate) const DEFAULT_RATE_LIMIT_MAX: Duration = Duration::from_secs(3600);
+
 const API_SETTINGS: [&str; 8] = [
     "SWITCHBOT_API_TOKEN",
     "SWITCHBOT_API_SECRET",
@@ -28,17 +30,13 @@ pub struct Config {
     pub cache_enabled: bool,
     pub cache_ttl: Duration,
     pub delay: Duration,
-    pub rate_limit_max: Duration,
     pub api_timeout: Duration,
     pub ca_bundle: Option<PathBuf>,
 }
 
 impl Config {
     pub fn load(directory: &Path) -> Result<Self> {
-        Self::from_values(&load_values_with_validation(directory, |name, values| {
-            API_SETTINGS.contains(&name)
-                && (name != "CURL_CA_BUNDLE" || value(values, "REQUESTS_CA_BUNDLE", "").is_empty())
-        })?)
+        Self::from_values(&load_api_values(directory)?)
     }
 
     pub fn from_values(values: &Values) -> Result<Self> {
@@ -53,10 +51,6 @@ impl Config {
             .parse()
             .context("CACHE_EXPIRE_SECOND must be an integer")?;
         let delay = duration(values, "DELAY_SECOND", "1", true)?;
-        let rate_limit_max = value(values, "RATE_LIMIT_MAX_SECOND", "3600")
-            .trim()
-            .parse::<NonZeroU32>()
-            .context("RATE_LIMIT_MAX_SECOND must be an integer between 1 and 4294967295")?;
         let api_timeout = duration(values, "API_TIMEOUT_SECOND", "30", false)?;
         Ok(Self {
             api_token: required("SWITCHBOT_API_TOKEN")?,
@@ -64,7 +58,6 @@ impl Config {
             cache_enabled: ttl > 0,
             cache_ttl: Duration::from_secs(ttl.max(0) as u64),
             delay,
-            rate_limit_max: Duration::from_secs(rate_limit_max.get().into()),
             api_timeout,
             ca_bundle: values
                 .get("REQUESTS_CA_BUNDLE")
@@ -73,6 +66,25 @@ impl Config {
                 .map(PathBuf::from),
         })
     }
+}
+
+pub(crate) fn load_api_values(directory: &Path) -> Result<Values> {
+    load_values_with_validation(directory, |name, values| {
+        API_SETTINGS.contains(&name)
+            && (name != "CURL_CA_BUNDLE" || value(values, "REQUESTS_CA_BUNDLE", "").is_empty())
+    })
+}
+
+// Config の公開フィールドを変えず、同じ設定値から利用制限の上限を読み取る。
+pub fn rate_limit_max(values: &Values) -> Result<Duration> {
+    let Some(raw) = values.get("RATE_LIMIT_MAX_SECOND") else {
+        return Ok(DEFAULT_RATE_LIMIT_MAX);
+    };
+    let seconds = raw
+        .trim()
+        .parse::<NonZeroU32>()
+        .context("RATE_LIMIT_MAX_SECOND must be an integer between 1 and 4294967295")?;
+    Ok(Duration::from_secs(seconds.get().into()))
 }
 
 fn value<'a>(values: &'a Values, name: &str, default: &'a str) -> &'a str {

@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use switchbot_exporter::config::{Config, Values, load_values, parse_env};
+use switchbot_exporter::config::{Config, Values, load_values, parse_env, rate_limit_max};
 
 #[cfg(unix)]
 use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::Path, process::Command};
@@ -60,7 +60,7 @@ fn defaults_preserve_cache_and_request_delay() {
     assert!(config.cache_enabled);
     assert_eq!(config.cache_ttl, Duration::from_secs(600));
     assert_eq!(config.delay, Duration::from_secs(1));
-    assert_eq!(config.rate_limit_max, Duration::from_secs(3600));
+    assert_eq!(rate_limit_max(&values).unwrap(), Duration::from_secs(3600));
     assert_eq!(config.api_timeout, Duration::from_secs(30));
 }
 
@@ -172,7 +172,7 @@ fn fractional_delays_and_custom_ttl_are_supported() {
     // Assert
     assert_eq!(config.cache_ttl, Duration::from_secs(300));
     assert_eq!(config.delay, Duration::from_millis(500));
-    assert_eq!(config.rate_limit_max, Duration::from_secs(120));
+    assert_eq!(rate_limit_max(&values).unwrap(), Duration::from_secs(120));
     assert_eq!(config.api_timeout, Duration::from_millis(2500));
 }
 
@@ -190,10 +190,6 @@ fn invalid_numeric_settings_are_rejected() {
         ("DELAY_SECOND", "-1"),
         ("DELAY_SECOND", "NaN"),
         ("DELAY_SECOND", "inf"),
-        ("RATE_LIMIT_MAX_SECOND", "0"),
-        ("RATE_LIMIT_MAX_SECOND", "-1"),
-        ("RATE_LIMIT_MAX_SECOND", "1.5"),
-        ("RATE_LIMIT_MAX_SECOND", "4294967296"),
         ("API_TIMEOUT_SECOND", "0"),
         ("API_TIMEOUT_SECOND", "-1"),
         ("API_TIMEOUT_SECOND", "NaN"),
@@ -210,6 +206,24 @@ fn invalid_numeric_settings_are_rejected() {
 
         // Assert
         assert!(error.to_string().contains(key), "{key}={value}");
+    }
+}
+
+/// 利用制限の上限に正の整数秒だけが受け付けられること。
+/// Arrange: ゼロ・負数・小数・範囲外の秒数が用意されること。
+/// Act: 利用制限の上限が読み込まれること。
+/// Assert: 設定名を含むエラーが返されること。
+#[test]
+fn rate_limit_cap_rejects_invalid_seconds() {
+    // Arrange
+    for raw in ["0", "-1", "1.5", "4294967296"] {
+        let values = Values::from([("RATE_LIMIT_MAX_SECOND".to_owned(), raw.to_owned())]);
+
+        // Act
+        let error = rate_limit_max(&values).unwrap_err();
+
+        // Assert
+        assert!(error.to_string().contains("RATE_LIMIT_MAX_SECOND"));
     }
 }
 

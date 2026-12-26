@@ -109,7 +109,7 @@ impl MockApi {
     }
 
     fn client(&self, values: &Values) -> Switchbot {
-        Switchbot::with_base_url(Config::from_values(values).unwrap(), self.url.clone()).unwrap()
+        Switchbot::from_values(values, self.url.clone()).unwrap()
     }
 }
 
@@ -825,6 +825,14 @@ async fn explicit_limit_responses_honor_http_dates_across_scrapes() {
         (StatusCode::SERVICE_UNAVAILABLE, json!({})),
         (StatusCode::OK, json!({"statusCode": 429})),
         (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"statusCode": 190, "message": "Too Many Requests"}),
+        ),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"statusCode": 190, "message": "Rate limit exceeded"}),
+        ),
+        (
             StatusCode::OK,
             json!({"statusCode": 190, "message": "Too Many Requests"}),
         ),
@@ -869,6 +877,43 @@ async fn explicit_limit_responses_honor_http_dates_across_scrapes() {
         assert_eq!(recovered.status(), StatusCode::OK);
         assert_scrape_counts(&response_text(recovered).await, 1, 0);
         assert_eq!(api.requests().len(), 3);
+    }
+}
+
+/// Retry-After のない HTTP エラーでも本文の利用制限が適用されること。
+/// Arrange: API の利用制限を示す 503 と通常の 503 が用意されること。
+/// Act: 失敗直後に別の端末の status が要求されること。
+/// Assert: 元の HTTP status だけが診断に残り、制限を明示した場合だけ通信が抑止されること。
+#[tokio::test(start_paused = true)]
+async fn http_error_bodies_distinguish_rate_limits_from_device_failures() {
+    // Arrange
+    let _clock = ControlledClock::new();
+    let values = configuration();
+    for code in [429, 190] {
+        let failure = MockResponse {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            retry_after: None,
+            body: json!({"statusCode": code, "message": "raw-upstream-detail"}).to_string(),
+        };
+        let api = MockApi::new(vec![
+            ("/v1.1/devices/first/status".to_owned(), vec![failure]),
+            (
+                "/v1.1/devices/next/status".to_owned(),
+                vec![status_response(json!({"battery": 75}))],
+            ),
+        ])
+        .await;
+        let mut client = api.client(&values);
+
+        // Act
+        let error = client.fetch_device_status("first").await.unwrap_err();
+        let next = client.fetch_device_status("next").await;
+
+        // Assert
+        assert!(error.to_string().contains("503"));
+        assert_no_upstream_details(&format!("{error:?}"), &values);
+        assert_eq!(next.is_err(), code == 429);
+        assert_eq!(api.requests().len(), if code == 429 { 1 } else { 2 });
     }
 }
 

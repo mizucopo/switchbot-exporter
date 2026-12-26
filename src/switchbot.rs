@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fmt, fs,
+    path::Path,
     time::{Duration, SystemTime},
 };
 
@@ -16,7 +17,10 @@ use serde_json::Value;
 use sha2::Sha256;
 use tokio::time::Instant;
 
-use crate::{config::Config, metrics::Metrics};
+use crate::{
+    config::{self, Config, Values},
+    metrics::Metrics,
+};
 
 pub const BASE_URL: &str = "https://api.switch-bot.com";
 pub const DEVICE_TYPES: [&str; 12] = [
@@ -109,9 +113,22 @@ pub struct Switchbot {
     cache: HashMap<String, CacheEntry>,
     last_request: Option<Instant>,
     rate_limit: Duration,
+    rate_limit_max: Duration,
 }
 
 impl Switchbot {
+    /// CLI と HTTP サーバーで、環境変数と .env を一度だけ読み込む。
+    pub fn load(directory: &Path) -> Result<Self> {
+        Self::from_values(&config::load_api_values(directory)?, Url::parse(BASE_URL)?)
+    }
+
+    pub fn from_values(values: &Values, base_url: Url) -> Result<Self> {
+        let maximum = config::rate_limit_max(values)?;
+        let mut client = Self::with_base_url(Config::from_values(values)?, base_url)?;
+        client.rate_limit_max = maximum;
+        Ok(client)
+    }
+
     pub fn new(config: Config) -> Result<Self> {
         Self::with_base_url(config, Url::parse(BASE_URL)?)
     }
@@ -141,6 +158,7 @@ impl Switchbot {
             cache: HashMap::new(),
             last_request: None,
             rate_limit: Duration::ZERO,
+            rate_limit_max: config::DEFAULT_RATE_LIMIT_MAX,
         })
     }
 
@@ -277,10 +295,19 @@ impl Switchbot {
         let status = response.status();
         let retry_header = response.headers().get(RETRY_AFTER).cloned();
         if status.is_client_error() || status.is_server_error() {
-            if status == StatusCode::TOO_MANY_REQUESTS
-                || (status == StatusCode::SERVICE_UNAVAILABLE && retry_header.is_some())
-            {
-                self.rate_limit = retry_after(retry_header.as_ref(), self.config.rate_limit_max);
+            // 認証エラーとヘッダーだけで確定する制限は本文を待たない。
+            // その他の HTTP エラーも JSON が制限を明示する場合がある。
+            let limited = match status {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => false,
+                StatusCode::TOO_MANY_REQUESTS => true,
+                StatusCode::SERVICE_UNAVAILABLE if retry_header.is_some() => true,
+                _ => response
+                    .json::<Value>()
+                    .await
+                    .is_ok_and(|value| is_rate_limited(&value)),
+            };
+            if limited {
+                self.rate_limit = retry_after(retry_header.as_ref(), self.rate_limit_max);
             }
             return Err(ApiHttpError(status).into());
         }
@@ -291,7 +318,7 @@ impl Switchbot {
         let value: Value =
             serde_json::from_slice(&body).context("Invalid SwitchBot JSON response")?;
         if is_rate_limited(&value) {
-            self.rate_limit = retry_after(retry_header.as_ref(), self.config.rate_limit_max);
+            self.rate_limit = retry_after(retry_header.as_ref(), self.rate_limit_max);
             bail!("SwitchBot API rate limit reached");
         }
         if let Some(code) = value.get("statusCode")
