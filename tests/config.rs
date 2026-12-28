@@ -5,13 +5,13 @@ use std::{
     time::Duration,
 };
 
-use switchbot_exporter::config::{Config, Values, load_values, parse_env, rate_limit_max};
+use switchbot_exporter::config::{Config, Values, load_api_values, parse_env, rate_limit_max};
 
 #[cfg(unix)]
 use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::Path, process::Command};
 
 #[cfg(unix)]
-use switchbot_exporter::config::server_port;
+use switchbot_exporter::{config::server_port, switchbot::Switchbot};
 
 static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -279,7 +279,7 @@ fn nearest_dotenv_is_used_and_environment_has_priority() {
     let environment_path = std::env::var("PATH").expect("PATH が定義されること");
 
     // Act
-    let values = load_values(&nested).unwrap();
+    let values = load_api_values(&nested).unwrap();
 
     // Assert
     assert_eq!(values.get(&key).map(String::as_str), Some("child"));
@@ -369,20 +369,15 @@ fn isolated_configuration_probe() {
     // Act
     let result: anyhow::Result<()> = match consumer.as_str() {
         "port" => server_port(&directory).map(|port| assert_eq!(port, 19271)),
-        "api" | "api-ca" => Config::load(&directory).map(|config| {
-            assert_eq!(config.api_token, "dotenv-token-sensitive");
-            assert_eq!(config.api_secret, "dotenv-secret-sensitive");
-            if consumer == "api-ca" {
+        "api" => Switchbot::load(&directory).map(|_| ()),
+        "api-ca" => load_api_values(&directory)
+            .and_then(|values| Config::from_values(&values))
+            .map(|config| {
+                assert_eq!(config.api_token, "dotenv-token-sensitive");
+                assert_eq!(config.api_secret, "dotenv-secret-sensitive");
                 let expected_ca = std::env::var("CONFIG_PROBE_EXPECTED_CA").unwrap();
                 assert_eq!(config.ca_bundle.as_deref(), Some(Path::new(&expected_ca)));
-            }
-        }),
-        "values" => load_values(&directory).map(|values| {
-            assert_eq!(
-                values.get("SWITCHBOT_API_TOKEN").map(String::as_str),
-                Some("dotenv-token-sensitive")
-            );
-        }),
+            }),
         _ => panic!("公開設定の消費者が指定されること"),
     };
 
@@ -430,8 +425,8 @@ fn non_unicode_port_override_never_falls_back_to_dotenv_or_default() {
 }
 
 /// API が消費する非 UTF-8 設定の override が .env や既定値へ戻らないこと。
-/// Arrange: 認証・cache・delay・timeout の各非 UTF-8 値が設定されること。
-/// Act: 子プロセスの公開 Config::load から設定が読み込まれること。
+/// Arrange: 認証・cache・delay・利用制限上限・timeout の各非 UTF-8 値が設定されること。
+/// Act: 子プロセスの Switchbot::load から設定が読み込まれること。
 /// Assert: 指定変数名だけの通常エラーが返されること。
 #[cfg(unix)]
 #[test]
@@ -458,7 +453,7 @@ fn non_unicode_api_overrides_never_fall_back_to_dotenv_or_default() {
 
 /// 選択される CA bundle の非 UTF-8 override が別の設定へ戻らないこと。
 /// Arrange: REQUESTS と選択対象の CURL の各設定に非 UTF-8 値が設定されること。
-/// Act: 子プロセスの公開 Config::load から設定が読み込まれること。
+/// Act: 子プロセスの Switchbot::load から設定が読み込まれること。
 /// Assert: 指定変数名だけの通常エラーが秘密値を含めず返されること。
 #[cfg(unix)]
 #[test]
@@ -489,7 +484,7 @@ fn non_unicode_ca_override_never_falls_back_to_another_bundle() {
 
 /// REQUESTS が選択済みなら未使用 CURL の非 UTF-8 値が無視されること。
 /// Arrange: .env または実環境の REQUESTS と非 UTF-8 の CURL が設定されること。
-/// Act: 子プロセスの公開 Config::load から設定が読み込まれること。
+/// Act: 子プロセスで load_api_values の戻り値から Config が生成されること。
 /// Assert: 優先順位どおりの REQUESTS の CA path が正常に返されること。
 #[cfg(unix)]
 #[test]
@@ -521,7 +516,7 @@ fn selected_requests_bundle_ignores_unused_non_unicode_curl_override() {
 
 /// REQUESTS 未設定時に選択される CURL の非 UTF-8 値が拒否されること。
 /// Arrange: REQUESTS の定義がなく非 UTF-8 の CURL が設定されること。
-/// Act: 子プロセスの公開 Config::load から設定が読み込まれること。
+/// Act: 子プロセスの Switchbot::load から設定が読み込まれること。
 /// Assert: CURL の通常エラーが秘密値を含めず返されること。
 #[cfg(unix)]
 #[test]
@@ -538,25 +533,22 @@ fn selected_non_unicode_curl_override_is_rejected_when_requests_is_unset() {
     assert_configuration_probe(output);
 }
 
-/// 公開 load_values でも既知の非 UTF-8 override が拒否されること。
-/// Arrange: port・token・優先順位によらない全 CA 設定に非 UTF-8 値が設定されること。
-/// Act: 子プロセスの公開 load_values から設定が読み込まれること。
-/// Assert: 型変換前に該当変数名だけの通常エラーが返されること。
+/// port と API の設定が両方不正でも、それぞれの読み込みで使用する変数が報告されること。
+/// Arrange: port と token の両方に非 UTF-8 値が設定されること。
+/// Act: 子プロセスで server_port と Switchbot::load から個別に設定が読み込まれること。
+/// Assert: 各処理で使われる変数名のエラーが秘密値を含めず返されること。
 #[cfg(unix)]
 #[test]
-fn public_values_loader_rejects_known_non_unicode_overrides() {
+fn each_consumer_reports_its_own_non_unicode_setting() {
     // Arrange
     let directory = configuration_directory(true);
-    for key in [
-        "SERVER_PORT",
-        "SWITCHBOT_API_TOKEN",
-        "REQUESTS_CA_BUNDLE",
-        "CURL_CA_BUNDLE",
-    ] {
-        let environment = [(key, non_unicode_setting_value())];
-
+    let environment = [
+        ("SERVER_PORT", non_unicode_setting_value()),
+        ("SWITCHBOT_API_TOKEN", non_unicode_setting_value()),
+    ];
+    for (consumer, key) in [("port", "SERVER_PORT"), ("api", "SWITCHBOT_API_TOKEN")] {
         // Act
-        let output = configuration_probe(&directory.0, "values", Some(key), &environment);
+        let output = configuration_probe(&directory.0, consumer, Some(key), &environment);
 
         // Assert
         assert_configuration_probe(output);
@@ -589,13 +581,14 @@ fn server_port_defers_validation_of_api_configuration() {
 
 /// API 設定の読み込み時に未使用の環境変数の非 UTF-8 値が無視されること。
 /// Arrange: 正常な API 設定と非 UTF-8 の SERVER_PORT・廃止済みの CACHE_DIR が用意されること。
-/// Act: 子プロセスから公開 Config::load が読み込まれること。
-/// Assert: server 起動を必要としない API 設定が正常に返されること。
+/// Act: 子プロセスの Switchbot::load から設定が読み込まれること。
+/// Assert: API クライアントが正常に初期化されること。
 #[cfg(unix)]
 #[test]
 fn api_configuration_ignores_non_unicode_values_of_unused_settings() {
     // Arrange
     let directory = configuration_directory(true);
+    remove_dotenv_requests_bundle(&directory.0);
     let environment = [
         ("SERVER_PORT", non_unicode_setting_value()),
         ("CACHE_DIR", non_unicode_setting_value()),

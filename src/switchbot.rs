@@ -129,10 +129,6 @@ impl Switchbot {
         Ok(client)
     }
 
-    pub fn new(config: Config) -> Result<Self> {
-        Self::with_base_url(config, Url::parse(BASE_URL)?)
-    }
-
     /// テストではローカルHTTP境界を注入する。CLIから接続先は変更しない。
     pub fn with_base_url(config: Config, base_url: Url) -> Result<Self> {
         let mut builder = Client::builder()
