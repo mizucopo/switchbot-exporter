@@ -35,10 +35,6 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn load(directory: &Path) -> Result<Self> {
-        Self::from_values(&load_api_values(directory)?)
-    }
-
     pub fn from_values(values: &Values) -> Result<Self> {
         let required = |name: &str| {
             values
@@ -68,7 +64,8 @@ impl Config {
     }
 }
 
-pub(crate) fn load_api_values(directory: &Path) -> Result<Values> {
+/// .env と環境変数を読み込み、API で使う設定だけ UTF-8 を検証する。
+pub fn load_api_values(directory: &Path) -> Result<Values> {
     load_values_with_validation(directory, |name, values| {
         API_SETTINGS.contains(&name)
             && (name != "CURL_CA_BUNDLE" || value(values, "REQUESTS_CA_BUNDLE", "").is_empty())
@@ -110,12 +107,6 @@ pub fn server_port(directory: &Path) -> Result<u16> {
         .trim()
         .parse()
         .context("SERVER_PORT must be an integer between 0 and 65535")
-}
-
-pub fn load_values(directory: &Path) -> Result<Values> {
-    load_values_with_validation(directory, |name, _| {
-        name == "SERVER_PORT" || API_SETTINGS.contains(&name)
-    })
 }
 
 fn load_values_with_validation(

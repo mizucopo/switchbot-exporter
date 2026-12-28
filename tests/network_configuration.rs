@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use switchbot_exporter::{config::Config, switchbot::Switchbot};
+use switchbot_exporter::{config::load_api_values, switchbot::Switchbot};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
@@ -214,7 +214,7 @@ fn probe(directory: &Path, base_url: &str, expected: &str, environment: &[(&str,
 
 /// 子プロセスの環境設定でだけネットワーク client が生成されること。
 /// Arrange: 親からローカル URL・期待値・隔離された環境が設定されること。
-/// Act: 公開 Config と Switchbot から status が取得されること。
+/// Act: API 設定を読み込んだ Switchbot から status が取得されること。
 /// Assert: 設定に応じた成功値または検証エラーが返されること。
 #[tokio::test]
 #[ignore = "隔離された子プロセスからのみ実行"]
@@ -225,11 +225,11 @@ async fn isolated_network_probe() {
     };
     let expected = std::env::var("TEST_EXPECTED_RESPONSE").unwrap();
     let directory = std::env::current_dir().unwrap();
-    let client = Config::load(&directory).and_then(|config| {
-        Switchbot::with_base_url(config, reqwest::Url::parse(&base_url).unwrap())
-    });
+    let base_url = reqwest::Url::parse(&base_url).unwrap();
 
     // Act
+    let client =
+        load_api_values(&directory).and_then(|values| Switchbot::from_values(&values, base_url));
     let result = match client {
         Ok(mut client) => client.fetch_device_status("meter").await,
         Err(error) => Err(error),
