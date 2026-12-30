@@ -30,6 +30,21 @@ bash tests/docker_smoke.sh switchbot-exporter:develop
 
 リリース分類と採番・公開の詳細は、下記の関連文書を参照してください。
 
+## CLI のローカル実行
+
+ソースから実行する場合は Rust 1.94 以上を利用します。標準 toolchain は `rust-toolchain.toml` に記載しています。
+
+```sh
+cargo build --release --locked
+./target/release/switchbot-exporter exporter
+./target/release/switchbot-exporter devices
+./target/release/switchbot-exporter device-status DEVICE_ID
+./target/release/switchbot-exporter metrics
+```
+
+`devices` と `device-status` は JSON、`metrics` は Prometheus text を標準出力へ返します。`metrics` も端末別の失敗を隔離し、部分成功は終了コード0、全体失敗は非0になります。
+停止方法は [バイナリの導入・設定・停止](native-distribution.md) を参照してください。
+
 ## 関連文書
 
 - [開発時の作業範囲と確認手順](../AGENTS.md)
@@ -47,6 +62,7 @@ bash tests/docker_smoke.sh switchbot-exporter:develop
   - [ネイティブ PR 検証](native-pr-checks.md)
 - [PR とリリース分類](../CONTRIBUTING.md)
   - [コミットする差分の確認](agents/commits.md)
+  - [PR 本文のひな形](../.github/pull_request_template.md)
   - [既存コミットからの PR 作成](agents/create-pr.md)
   - [必須 CI と Codex レビューの確認](agents/codex-review.md)
   - [採番・公開](release.md)
