@@ -77,13 +77,5 @@ API の失敗診断は CLI・HTTP server ともに、失敗の種類や HTTP sta
 
 ## 設定
 
-設定一覧と既定値は [README](../README.md#利用方法) を参照する。環境変数が `.env` より優先される。`.env` は作業 directory から親へ探索し、最初に見つかった一つだけを読み込む。引用符の除去と値の前後の空白除去を行い、重複キーは最後の定義を採用する。`export` prefix、inline comment、変数・escape 展開は行わない。
-
-proxy はプロセス環境の `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`（小文字表記も可）を使う。独自 CA は `REQUESTS_CA_BUNDLE`、未設定または空なら `CURL_CA_BUNDLE` の PEM bundle ファイルを使用し、証明書・hostname を検証する。不正・空・読込不能な bundle は取得失敗とする。
-
-### 旧キャッシュ設定からの移行
-
-廃止された `CACHE_DIR` は値にかかわらず無視される。
-
-- `CACHE_DIR=` でキャッシュを無効にしていた場合は、更新前にその行を削除し、`CACHE_EXPIRE_SECOND=0` に設定する。有効期間を指定しないまま更新すると、既定の 600 秒でキャッシュが有効になる。
-- `CACHE_DIR` にパスを指定していた場合は、その設定を削除できる。現在はメモリだけに保存するため、ディスク上のキャッシュやパスの移行は不要。
+設定一覧・既定値、環境変数の優先順位や独自 CA の指定は [設定](configuration.md) を参照する。
+.env の値は引用符と前後の空白を除去し、重複キーは最後の定義を採用する。`export` prefix、inline comment、変数・escape 展開は行わない。
